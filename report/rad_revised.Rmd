@@ -1,0 +1,1915 @@
+---
+title: "Comparative TF Program Analysis Pipeline"
+author: "Dragana Milenković"
+date: "2026-07-17"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 9, fig.height = 6, dpi = 150,
+                      fig.align = "center", comment = "#>")
+options(stringsAsFactors = FALSE)
+set.seed(2026)
+```
+
+**Goal.** Reusable data engine for comparative muscle-disease RNA-Seq.
+
+**About this work.** This pipeline is designed to *prioritise convergent transcription-factor programs* that reproduce across independent muscle-disease cohorts and/or annotation sources, not to prove a shared disease mechanism.
+
+All results are inference from steady-state bulk expression: they identify reproducible regulatory *programs* and generate hypotheses, they do not establish causality. Where two analysis layers (TF-activity inference and pathway enrichment) agree, that is treated as *corroboration* of the same underlying expression signal, not as independent validation, because both are downstream summaries of the same per-gene moderated statistics.
+
+**Pipeline structure.** Part 1 loads and models the data (analysis infrastructure). Part 2 is quality control: diagnostic only, batch-corrected matrices and in later PCA/heatmaps are visualisation-only, while all significance testing uses the raw model-space logCPM with batch as a covariate. Parts 3-4 are analysis (severity trend; composition adjustment). Parts 5-6 are the core inference (TF activity, enrichment, cross-disease gates). Part 7 is explicitly for exploratory purposes.
+
+**Observations** (what the data show) are kept distinct from **conclusions** (what we infer): results that are hypotheses rather than established findings should be labelled as such, and the *Limitations* section states what this design cannot show.
+
+**Figure conventions and what each figure does / does not show.** Color convention throughout: red = activated / up-regulated, blue = repressed / down-regulated; NES is the normalised enrichment score (sign = direction); `*` marks FDR-significant. Counts (samples, TFs) appear in captions where they affect interpretation.
+
+Scope of the main figures:
+
+-   QC panels: show data quality and confounding structure; they justify the model but say nothing about disease biology.
+-   Severity dose-response and trend heatmap: show whether modules change monotonically with sarcopenia severity.
+-   Composition robustness: shows whether the metabolic axis survives immune-composition adjustment; survival means intrinsic to the model, not proof of a cell-autonomous mechanism.
+-   TF bars, heatmap, dot plot: show inferred TF activity (coordinated target-gene direction), not measured TF abundance.
+-   Metabolic triangulation: shows one metabolic signal recurring across overlapping databases.. It is corroboration, not independent replication.
+-   Cross-disease correlation, Gate B null, pan-disease shortlist: show whether cross-disease TF similarity exceeds the shared-tissue baseline and survives cross-cohort concordance; a positive result is reproducible convergence, but still short of mechanistic proof.
+-   USF1 landscape: it is exploratory and hypothesis-generating part, not a validated regulator.
+
+### Part 1 Setup
+
+```{r packages}
+# 0 Packages
+.required <- c("dplyr","tidyr","readr","tibble","stringr","purrr",
+               "ggplot2","ggrepel","patchwork","pheatmap","RColorBrewer","scales",
+               "limma","edgeR","matrixStats","msigdbr","fgsea","decoupleR",
+               "AnnotationDbi","org.Hs.eg.db")
+.missing <- .required[!vapply(.required, requireNamespace, logical(1), quietly = TRUE)]
+if (length(.missing)) stop("Install first: ", paste(.missing, collapse = ", "))
+invisible(lapply(.required, library, character.only = TRUE))
+
+have_geoquery <- requireNamespace("GEOquery", quietly = TRUE)
+have_readxl   <- requireNamespace("readxl",   quietly = TRUE)
+have_upset    <- requireNamespace("UpSetR",   quietly = TRUE)
+have_ggraph   <- requireNamespace("ggraph",   quietly = TRUE) &&
+                 requireNamespace("igraph",   quietly = TRUE)
+```
+
+```{r config}
+# 1 Config 
+CONFIG <- list(
+  seed = 2026,
+  collapse_by = "maxcount", # Here duplicate gene symbols are resolved: "maxcount" | "maxvar"
+  de   = list(fdr = 0.05, lfc = 1), # DEG-calling thresholds
+  gsea = list(fdr_exploratory = 0.25, minSize = 15, maxSize = 500),
+  ulm  = list(minsize = 5, lowconf = 15), # minsize excludes tiny regulons; lowconf flags small-but-kept ones
+  perm = list(nperm = 100, workers = 2, sided = "two"),  # !!! Change to 1000 later
+  qc   = list(lib_frac_flag = 0.5, lib_frac_hard = 0.2),  # QC decision thresholds (fraction of median library size)
+  dirs = list(tables = "tables", checkpoints = "checkpoints", plots = "plots"),
+  paths = list(
+    myo_counts  = "data/GSE220915_anonym_counts_hg38.tsv.gz",
+    myo_blockmap= "data/GSE220915_sample_diagnosis.csv",  # optional external label map (overrides hard-coded ranges)
+    sarc_111006 = "data/GSE111006_raw_counts_GRCh38.p13_NCBI.tsv",
+    sarc_111010 = "data/GSE111010_raw_counts_GRCh38.p13_NCBI.tsv",
+    sarc_111016 = "data/GSE111016_raw_counts_GRCh38.p13_NCBI.tsv",
+    samplesheet = "data/MEMOSA_samplesheet.csv",
+    mitocarta   = "data/Human.MitoCarta3.0.xls"
+  )
+)
+set.seed(CONFIG$seed)
+for (d in CONFIG$dirs) dir.create(d, showWarnings = FALSE)
+```
+
+```{r helpers}
+# 2 Shared helper functions
+ckpt_save <- function(o, n) saveRDS(o, file.path(CONFIG$dirs$checkpoints, paste0(n, ".rds")))
+ckpt_load <- function(n) { p <- file.path(CONFIG$dirs$checkpoints, paste0(n, ".rds"))
+                           if (file.exists(p)) readRDS(p) else NULL }
+
+# Answers: is this gene a DEG? Used by every count/overlap chunk.
+count_degs <- function(deg, fdr = CONFIG$de$fdr, lfc = CONFIG$de$lfc)
+  sum(deg$adj.P.Val < fdr & abs(deg$logFC) > lfc, na.rm = TRUE)
+deg_genes  <- function(deg, fdr = CONFIG$de$fdr, lfc = CONFIG$de$lfc)
+  deg$gene[deg$adj.P.Val < fdr & abs(deg$logFC) > lfc]
+
+# Per-contrast DE summary at the configured thresholds (Section 8): up / down / total.
+# Same FDR + |logFC| everywhere (CONFIG$de) unless a section explicitly says otherwise.
+deg_summary_table <- function(results, fdr = CONFIG$de$fdr, lfc = CONFIG$de$lfc) {
+  purrr::imap_dfr(results, function(res, ds) {
+    purrr::imap_dfr(res$deg, function(d, contrast) {
+      sig <- d$adj.P.Val < fdr & abs(d$logFC) > lfc
+      data.frame(dataset = ds, contrast = contrast,
+                 n_up    = sum(sig & d$logFC > 0, na.rm = TRUE),
+                 n_down  = sum(sig & d$logFC < 0, na.rm = TRUE),
+                 n_total = sum(sig, na.rm = TRUE))
+    })
+  })
+}
+
+disease_colors <- c(Sarcopenia = "#e07b39", `normal muscle` = "#4c72b0",
+                    IMNM = "#dd8452", DM = "#55a868", AS = "#c44e52", IBM = "#8172b2")
+dir_colors <- c(activated = "#c44e52", repressed = "#4c72b0",
+                Up = "#c44e52", Down = "#4c72b0", NS = "#bdbdbd")
+
+nice_theme <- function(b = 12) ggplot2::theme_minimal(base_size = b) +
+  ggplot2::theme(panel.grid.minor = ggplot2::element_blank(),
+        panel.grid.major = ggplot2::element_line(linewidth = 0.25),
+        axis.title = ggplot2::element_text(face = "bold"),
+        plot.title = ggplot2::element_text(face = "bold"),
+        legend.title = ggplot2::element_text(face = "bold"),
+        strip.text = ggplot2::element_text(face = "bold"))
+```
+
+```{r generic_loaders}
+# 3 Generic loaders (dataset-agnostic)
+# 3a. Collapse probe/gene IDs to unique HGNC symbols.
+# collapse_by = "maxcount" keeps the most highly expressed probe per symbol
+# (most reliably measured); "maxvar" keeps the most variable.
+# Exposed as a CONFIG option so the rule is documented, not buried.
+collapse_to_symbol <- function(counts, keytype, collapse_by = CONFIG$collapse_by) {
+  ids    <- rownames(counts)
+  lookup <- if (keytype == "ENSEMBL") sub("\\..*$", "", ids) else ids
+  # strip Ensembl version suffix
+  sym <- AnnotationDbi::mapIds(org.Hs.eg.db, keys = lookup, column = "SYMBOL",
+                               keytype = keytype, multiVals = "first")
+  keep   <- !is.na(sym) & sym != ""
+  n_drop <- sum(!keep)
+  counts <- counts[keep, , drop = FALSE]; sym <- sym[keep]
+  n_ids_sym <- length(sym)
+  n_multi   <- sum(table(sym) > 1) # symbols mapped by >1 id
+  # Collapse-rule choice (documented, not buried): 'maxcount' keeps, per symbol,
+  # the most highly expressed id -> most reliably measured, conservative against
+  # low-count noisy duplicates; 'maxvar' keeps the most variable id -> maximises
+  # signal but can chase outliers. maxcount is the default because these are bulk
+  # libraries where read depth is a better reliability proxy than variance. The
+  # collapse_sensitivity() helper below quantifies how much this choice matters.
+  metric <- switch(collapse_by,
+                   maxcount = rowSums(counts),
+                   maxvar   = matrixStats::rowVars(counts),
+                   stop("CONFIG$collapse_by must be 'maxcount' or 'maxvar'"))
+  ord    <- order(metric, decreasing = TRUE)
+  counts <- counts[ord, , drop = FALSE]; sym <- sym[ord]
+  first  <- !duplicated(sym)
+  counts <- counts[first, , drop = FALSE]; rownames(counts) <- sym[first]
+  n_collapsed <- n_ids_sym - nrow(counts)      # duplicate ids discarded by collapsing
+  attr(counts, "collapse_stats") <- c(n_input = length(ids), n_no_symbol = n_drop,
+                                      n_multi_symbols = n_multi, n_collapsed = n_collapsed,
+                                      n_symbols = nrow(counts))
+  message(sprintf("[collapse_to_symbol] %d ids -> %d symbols | dropped %d (no symbol); collapsed %d duplicate ids across %d multi-mapped symbols (rule: %s)",
+                  length(ids), nrow(counts), n_drop, n_collapsed, n_multi, collapse_by))
+  counts
+}
+
+# Sensitivity of the duplicate-symbol collapse: does maxcount vs maxvar change which
+# id represents each symbol, and does it move the aggregate expression? Reports the
+# fraction of symbols with an identical representative and the Spearman correlation
+# of per-symbol mean expression between the two rules.
+collapse_sensitivity <- function(files, id_type) {
+  if (identical(id_type, "SYMBOL")) {
+    cat("[collapse_sensitivity] id_type=SYMBOL: no collapsing needed\n"); return(invisible(NULL))
+  }
+  raw <- do.call(cbind, lapply(files, function(f)
+    as.matrix(read.delim(f, row.names = 1, check.names = FALSE))))
+  a <- collapse_to_symbol(raw, id_type, "maxcount")
+  b <- collapse_to_symbol(raw, id_type, "maxvar")
+  sh <- intersect(rownames(a), rownames(b))
+  same_rep <- mean(vapply(sh, function(g) identical(unname(a[g, ]), unname(b[g, ])), logical(1)))
+  rho <- suppressWarnings(cor(rowMeans(a[sh, ]), rowMeans(b[sh, ]), method = "spearman"))
+  cat(sprintf("[collapse_sensitivity] %s: %d shared symbols | identical representative for %.1f%% | Spearman(mean expr) = %.4f\n",
+              id_type, length(sh), 100 * same_rep, rho))
+  invisible(list(same_rep = same_rep, rho = rho, n = length(sh)))
+}
+
+# 3b. Read one or many count matrices and merge on shared genes, then collapse.
+# Using intersect() (not identical-rownames) makes it robust to any GEO matrices
+# not just the pre-aligned NCBI ones.
+load_counts <- function(files, id_type = c("ENSEMBL","ENTREZID","SYMBOL"),
+                        collapse_by = CONFIG$collapse_by) {
+  id_type <- match.arg(id_type)
+  mats <- lapply(files, function(f)
+    as.matrix(read.delim(f, row.names = 1, check.names = FALSE)))
+  if (length(mats) > 1) {
+    common_g <- Reduce(intersect, lapply(mats, rownames))
+    stopifnot(length(common_g) > 0)
+    mats <- lapply(mats, function(m) m[common_g, , drop = FALSE])
+  }
+  counts <- do.call(cbind, mats)
+  if (id_type == "SYMBOL") counts else collapse_to_symbol(counts, id_type, collapse_by)
+}
+```
+
+**Diagnosis-label resolution and mandatory audit (Gate A).** Myositis sample labels come from two sources: GEO series-matrix titles (primary) and an offline hard-coded index-to-diagnosis map (fallback). These are cross-checked automatically: **if GEO-derived labels and the offline block-map labels disagree for any sample, the pipeline stops and the dataset must be manually verified before interpretation.** The offline map is used only when GEO is unreachable, and then only with an explicit warning that the labels are unaudited. Where possible the map is supplied as an external, version-controlled file (`data/GSE220915_sample_diagnosis.csv`) rather than as hard-coded index ranges.
+
+```{r diagnosis_label_myo}
+# 4 Diagnosis-label resolution for myositis
+# GEO-derived labels are now PRIMARY; the hardcoded block map is a documented offline fallback only.
+# This removes the silent-misalignment risk that the old script only *checked* after the fact.
+try_geo_labels <- function(accession, idx) {
+  if (!have_geoquery) return(NULL)
+  gse <- try(GEOquery::getGEO(accession, GSEMatrix = TRUE)[[1]], silent = TRUE)
+  if (inherits(gse, "try-error")) return(NULL)
+  ttl   <- Biobase::pData(gse)$title
+  g_idx <- as.integer(stringr::str_extract(ttl, "(?<=sample_)\\d+"))
+  g_dx  <- toupper(stringr::str_extract(ttl, "[A-Za-z]+$"))
+  g_map <- setNames(dplyr::recode(g_dx, NT = "normal muscle"), g_idx)
+  unname(g_map[as.character(idx)])
+}
+
+resolve_myo_labels <- function(idx, spec) {
+  geo <- try_geo_labels(spec$geo_accession, idx)
+  blk <- spec$block_map(idx)
+  if (!is.null(geo) && !anyNA(geo)) {
+    # MANDATORY audit (Gate A): GEO is primary, but it MUST agree with the offline
+    # block map. Disagreement means one label source is wrong -> stop rather than
+    # silently mislabel samples.
+    mism <- which(geo != blk)
+    if (length(mism))
+      stop(sprintf("[Gate A] GEO vs block-map label MISMATCH at %d sample(s): %s. Manually verify before interpretation.",
+                   length(mism), paste(idx[mism], collapse = ", ")))
+    message("[labels] GEO-derived diagnosis (primary); Gate A PASS (block map agrees)")
+    return(geo)
+  }
+  warning("[labels] GEO labels unavailable -> using UNAUDITED offline block map. ",
+          "These labels are hard-coded sample-index ranges and MUST be verified before interpretation.")
+  blk
+}
+
+# Optional audit: agreement between GEO labels and the offline block map.
+gate_A_report <- function(idx, spec) {
+  geo <- try_geo_labels(spec$geo_accession, idx)
+  if (is.null(geo)) { cat("[Gate A] GEOquery unavailable — cannot audit.\n"); return(invisible(NULL)) }
+  blk <- spec$block_map(idx)
+  tab <- table(block_map = blk, geo_title = geo)
+  diag_ok <- all(blk == geo)
+  cat("[Gate A] block-map vs GEO-title cross-tab:\n"); print(tab)
+  cat(if (diag_ok) "[Gate A] PASS — perfect agreement.\n"
+      else "[Gate A] MISMATCH — investigate before trusting the block map.\n")
+  invisible(list(table = tab, diagonal = diag_ok))
+}
+```
+
+```{r per_dataset_builders}
+# 5 Per-dataset builders
+build_meta_sarc <- function(counts, spec) {
+  ss <- read.csv(spec$meta_file)
+  ss <- ss[!duplicated(ss$bio_sample), ]; rownames(ss) <- ss$bio_sample
+  common <- intersect(colnames(counts), rownames(ss))
+  stopifnot(length(common) == ncol(counts))
+  meta <- ss[common, ]
+  meta$cohort_center <- factor(meta$cohort_center)
+  meta$age           <- as.numeric(meta$age)
+  meta$group         <- factor(meta$group)
+  list(counts = counts[, common, drop = FALSE], meta = meta)
+}
+
+build_meta_myo <- function(counts, spec) {
+  idx <- as.integer(sub("sample_", "", colnames(counts)))
+  dx  <- resolve_myo_labels(idx, spec)
+  meta <- data.frame(sample_id = colnames(counts),
+                     diagnosis  = factor(dx, levels = spec$diag_levels),
+                     row.names  = colnames(counts))
+  stopifnot(!anyNA(meta$diagnosis))
+  list(counts = counts, meta = meta)
+}
+```
+
+```{r dataset_registry}
+# 6 DATASET Registry - add a disease = add an entry here.
+# Design asymmetry across datasets is driven by AVAILABLE METADATA, not by choice:
+#   * SARCOPENIA pools 3 cohorts, so cohort_center + age exist and are real
+#     confounders that MUST be adjusted for;
+#   * MYOSITIS ships only a diagnosis label per sample - no centre or
+#     age columns exist - so those terms cannot be modelled. The design reflects the
+#     data that exists; this asymmetry is restated in the Limitations section.
+DATASETS <- list(
+
+  sarcopenia = list(
+    label        = "Sarcopenia (GSE111006/010/016)",
+    counts_files = with(CONFIG$paths, c(sarc_111006, sarc_111010, sarc_111016)),
+    id_type      = "ENTREZID",
+    meta_file    = CONFIG$paths$samplesheet,
+    meta_builder = build_meta_sarc,
+    group_col    = "group",
+    design       = ~ 0 + group + cohort_center + age,
+    contrasts    = c(Sarcopenia_vs_Healthy  = "groupsarcopenia - grouphealthy",
+                     LowMass_vs_Healthy      = "grouplow_muscle_mass_only - grouphealthy",
+                     LowStrength_vs_Healthy  = "grouplow_strength_or_perf_only - grouphealthy"),
+    batch        = list(col = "cohort_center", covar = "age")
+  ),
+
+  myositis = list(
+    label         = "Myositis (GSE220915)",
+    counts_files  = CONFIG$paths$myo_counts,
+    id_type       = "ENSEMBL",
+    meta_builder  = build_meta_myo,
+    group_col     = "diagnosis",
+    geo_accession = "GSE220915",
+    diag_levels   = c("normal muscle","IMNM","DM","AS","IBM"),
+    # Offline diagnosis map for GSE220915. PROVENANCE: sample order follows the GEO
+    # series matrix; the index ranges below were transcribed from the study sample
+    # table. This hard-coded block is a DOCUMENTED FALLBACK only -- if the external
+    # file data/GSE220915_sample_diagnosis.csv (columns: sample_index,diagnosis)
+    # exists it takes precedence, keeping the mapping version-controlled, not in code.
+    block_map     = function(idx) {
+      ext <- CONFIG$paths$myo_blockmap
+      if (!is.null(ext) && file.exists(ext)) {
+        tab <- utils::read.csv(ext)
+        dx  <- setNames(as.character(tab$diagnosis), as.character(tab$sample_index))
+        return(unname(dx[as.character(idx)]))
+      }
+      dx <- rep(NA_character_, 165)
+      dx[1:44]<-"IMNM"; dx[45:60]<-"IBM"; dx[61:78]<-"AS"; dx[79:96]<-"DM"
+      dx[97:129]<-"normal muscle"; dx[130:143]<-"DM"; dx[144:153]<-"IMNM"; dx[154:165]<-"DM"
+      dx[idx]
+    },
+    design    = ~ 0 + diagnosis,
+    contrasts = c(IMNM_vs_Control = "diagnosisIMNM - diagnosisnormal.muscle",
+                  DM_vs_Control   = "diagnosisDM - diagnosisnormal.muscle",
+                  AS_vs_Control   = "diagnosisAS - diagnosisnormal.muscle",
+                  IBM_vs_Control  = "diagnosisIBM - diagnosisnormal.muscle"),
+    batch     = NULL
+  )
+)
+
+# Global condition order used across figures (derived, not hardcoded twice).
+conds <- c("Sarcopenia","IMNM","DM","AS","IBM")
+```
+
+**About standard bulk-RNA-seq engine:**
+
+*filterByExpr -\> TMM -\> voomWithQualityWeights -\> lmFit -\> contrasts.fit -\> eBayes.*
+
+-   Thresholds/behaviour come from spec+CONFIG.
+
+-   save.plot=TRUE stores the mean-variance data so QC can render it.
+
+**WHY these choices (Section 6):**
+
+-    Design-aware filtering: *filterByExpr* receives the SAME design used for testing, so a gene is kept if expressed in a large enough subgroup of the ACTUAL model (not a naive global cutoff). This is why filtering happens AFTER the per-dataset design is built.
+
+-   *voomWithQualityWeights* (not plain voom): adds per-SAMPLE quality weights on top of the mean-variance trend, DOWN-WEIGHTING lower-quality libraries rather than removing them - consistent with the Part 2 policy of flagging-but-retaining borderline samples, so the model absorbs that heterogeneity instead of the QC step discarding data.
+
+-   *logcpm_viz* is VISUALISATION-ONLY: batch effects are removed (*removeBatchEffect*) for PCA/heatmaps, but inference (fit) uses the RAW voom logCPM with batch as a design covariate. Cleaned matrix and test matrix are deliberately kept separate.
+
+```{r orchestrators}
+# 7 Orchestrators - load and process any registry entry identically
+build_dataset <- function(name, spec = DATASETS[[name]]) {
+  ck <- ckpt_load(paste0("dataset_", name)); if (!is.null(ck)) return(ck)
+  counts <- load_counts(spec$counts_files, spec$id_type)
+  built  <- spec$meta_builder(counts, spec)
+  stopifnot(identical(colnames(built$counts), rownames(built$meta)))
+  out <- c(built, list(spec = spec, name = name))
+  ckpt_save(out, paste0("dataset_", name)); out
+}
+
+# Thresholds/behaviour come from spec+CONFIG. 
+# save.plot=TRUE stores the mean-variance data so QC can render it.
+
+process_dataset <- function(ds) {
+  counts <- ds$counts; meta <- ds$meta; spec <- ds$spec
+  design <- model.matrix(spec$design, data = meta); colnames(design) <- make.names(colnames(design))
+  dge  <- edgeR::DGEList(counts = counts)
+  keep <- edgeR::filterByExpr(dge, design = design)
+  dge  <- edgeR::calcNormFactors(dge[keep, , keep.lib.sizes = FALSE])
+  message(sprintf("[%s] genes after filterByExpr: %d / %d", spec$label, sum(keep), length(keep)))
+  v   <- limma::voomWithQualityWeights(dge, design, normalize.method = "none",
+                                       plot = FALSE, save.plot = TRUE)
+  cm  <- limma::makeContrasts(contrasts = unname(spec$contrasts), levels = design)
+  colnames(cm) <- names(spec$contrasts)
+  fit <- limma::eBayes(limma::contrasts.fit(limma::lmFit(v, design), cm))
+  deg <- lapply(setNames(colnames(cm), colnames(cm)), function(co)
+    limma::topTable(fit, coef = co, number = Inf, sort.by = "none") |>
+      tibble::rownames_to_column("gene"))
+  logcpm_viz <- v$E
+  if (!is.null(spec$batch)) {
+    keepf <- all.vars(spec$design)[1] # variable of interest to preserve
+    logcpm_viz <- limma::removeBatchEffect(
+      v$E, batch = meta[[spec$batch$col]],
+      covariates = if (!is.null(spec$batch$covar)) meta[[spec$batch$covar]] else NULL,
+      design = model.matrix(reformulate(keepf), data = meta))
+  }
+  list(design = design, dge = dge, v = v, fit = fit, deg = deg,
+       logcpm = v$E, logcpm_viz = logcpm_viz, contrasts = colnames(cm), spec = spec)
+}
+```
+
+```{r run_setup}
+# 8 Run every dataset through the same engine (registry-driven)
+datasets <- lapply(setNames(names(DATASETS), names(DATASETS)), build_dataset)
+results  <- lapply(names(datasets), function(nm) {
+  r <- ckpt_load(paste0("res_", nm))
+  if (is.null(r)) { r <- process_dataset(datasets[[nm]]); ckpt_save(r, paste0("res_", nm)) }
+  r
+})
+names(results) <- names(datasets)
+
+# Named handles for the datasets/results used in later sections
+res_sarc <- results$sarcopenia
+res_myo  <- results$myositis
+sarc     <- datasets$sarcopenia
+myo      <- datasets$myositis
+deg_sarc <- res_sarc$deg$Sarcopenia_vs_Healthy
+
+```
+
+**Dataset selection rationale (Section 2).** Two disease settings were chosen to test whether a metabolic/TF program recurs across *different* muscle pathologies: **sarcopenia** (age-related atrophy) and the **inflammatory myopathies** (myositis subtypes).
+
+Sarcopenia has three cohorts (harmonised on shared genes, then symbol-collapsed) so that cohort and age can be modelled as confounders; myositis is a single series analysed by subtype because it ships no centre/age metadata. This **asymmetry** **is a property of the available data**, not a modelling preference. The table below reports the accession, sample and gene counts (post-collapse), platform, comparison, harmonisation and batch handling per dataset.
+
+```{r dataset_provenance}
+dataset_provenance <- function() {
+  static <- list(
+    sarcopenia = list(accession  = "GSE111006 / GSE111010 / GSE111016",
+                      platform   = "bulk RNA-seq, GRCh38.p13 (NCBI raw counts, ENTREZ)",
+                      comparison = "sarcopenia & sub-phenotypes vs healthy",
+                      harmonisation = "3 cohorts merged on shared genes, symbol-collapsed",
+                      batch      = "cohort_center (+ age covariate)"),
+    myositis   = list(accession  = "GSE220915",
+                      platform   = "bulk RNA-seq, hg38 (Ensembl)",
+                      comparison = "IMNM / DM / AS / IBM vs normal muscle",
+                      harmonisation = "single cohort, 4 subtypes (no centre/age metadata)",
+                      batch      = "none available"))
+  do.call(rbind, lapply(names(datasets), function(nm) {
+    d <- datasets[[nm]]; st <- static[[nm]]
+    data.frame(dataset = d$spec$label, accession = st$accession,
+               n_samples = ncol(d$counts), n_genes = nrow(d$counts),
+               platform = st$platform, comparison = st$comparison,
+               harmonisation = st$harmonisation, batch = st$batch)
+  }))
+}
+knitr::kable(dataset_provenance(), caption = "Dataset provenance (sample/gene counts computed post symbol-collapse).")
+```
+
+```{r collapse_sensitivity_run}
+# Identifier-collapsing sensitivity (Section 3): maxcount vs maxvar, per dataset.
+invisible(lapply(names(DATASETS), function(nm)
+  collapse_sensitivity(DATASETS[[nm]]$counts_files, DATASETS[[nm]]$id_type)))
+```
+
+**Differential-expression thresholds and DEG counts (Section 8).** Differential expression uses one fixed rule everywhere:
+
+-   **Benjamini-Hochberg** **FDR** \< `r CONFIG$de$fdr` and \|log2FC\| \> `r CONFIG$de$lfc`. This is a standard, moderately stringent cut, not an exploratory one (the looser FDR of `r CONFIG$gsea$fdr_exploratory` is reserved for GSEA).
+
+The table reports up / down / total DEGs per contrast. A contrast with very few DEGs should be read as *either* limited power (small n) *or* genuine similarity to control - not automatically as a null result.
+
+```{r deg_summary}
+knitr::kable(deg_summary_table(results),
+             caption = sprintf("DEGs per contrast (BH FDR < %.2f, |log2FC| > %g)", CONFIG$de$fdr, CONFIG$de$lfc))
+```
+
+### Part 2 QC
+
+**QC policy (decisional, not just descriptive).** The metrics below drive an explicit decision rule. A sample is **flagged** (but retained) when its library size is below 50% of the cohort median, and becomes a **removal candidate** only if it falls below 20% of median *and* is shown to dominate PC1 or RLE spread. Flagging and removal are kept strictly separate: no sample is auto-removed. A per-sample QC table (library size, genes detected, % of median, % mitochondrial reads, flag, retained) is written to `tables/` and previewed below.
+
+```{r biological_control}
+# 0 Biological control panel - positive/negative controls
+MARKER_SETS <- list(
+  muscle  = list(genes = c("ACTA1","MYH1","MYH2","MYH7","MYL1","TTN"),
+                 expect = "high_expression"),
+                # confirms tissue identity
+  mito    = list(genes = c("PPARGC1A","ESRRA","NRF1","TFAM","NDUFA1","COX5A","ATP5F1A","SDHA"),
+                 expect = "down"),
+                # metabolic axis: expect repression
+  atrophy = list(genes = c("FBXO32","TRIM63","FOXO3","FOXO1","MSTN"),
+                 expect = "up"),
+                # ubiquitin-proteasome atrophy program
+  immune  = list(genes = c("CD68","CD4","CD8A","PTPRC","HLA-DRA","CD3E"),
+                 expect = "up")
+                # infiltration (myositis)
+)
+```
+
+```{r text_summary}
+# 1 Generalised QC Report
+qc_text_summary <- function(ds) {
+  counts <- ds$counts; meta <- ds$meta; grp <- ds$spec$group_col
+  stopifnot(identical(colnames(counts), rownames(meta)))
+  lib <- colSums(counts); det <- colSums(counts > 0)
+  is_int <- all(abs(counts - round(counts)) < 1e-8)
+  cat(sprintf("\n== QC: %s ==\n%d genes x %d samples | integer counts: %s\n",
+              ds$spec$label, nrow(counts), ncol(counts), is_int))
+  cat(sprintf("Library size: median %.2e | smallest = %.0f%% of median | median genes detected: %d\n",
+              median(lib), 100 * min(lib) / median(lib), median(det)))
+  print(table(meta[[grp]]))
+  frac  <- lib / median(lib)
+  small <- names(lib)[frac < CONFIG$qc$lib_frac_flag]
+  hardl <- names(lib)[frac < CONFIG$qc$lib_frac_hard]
+  cat(sprintf("Decision rule: FLAG library < %.0f%% of median (retain by default); removal CANDIDATE only if < %.0f%% of median AND it drives PC1/RLE (checked below).\n",
+              100*CONFIG$qc$lib_frac_flag, 100*CONFIG$qc$lib_frac_hard))
+  cat(if (length(small)) paste0("FLAGGED (retained, not removed): ", paste(small, collapse = ", "), "\n")
+      else "OK - no sample below the flag threshold.\n")
+  if (length(hardl)) cat("REMOVAL CANDIDATE (verify against PCA/RLE): ", paste(hardl, collapse = ", "), "\n")
+  invisible(list(lib = lib, det = det, small = small, hard = hardl, is_integer = is_int))
+}
+
+# Per-sample QC table (Section 5): library size, detection, %mito, flag, retained.
+# 'flagged' is NOT 'removed' - policy is flag-and-retain; full table written to tables/.
+qc_sample_table <- function(ds, flag = CONFIG$qc$lib_frac_flag, hard = CONFIG$qc$lib_frac_hard) {
+  counts <- ds$counts; meta <- ds$meta; grp <- ds$spec$group_col
+  lib <- colSums(counts); det <- colSums(counts > 0); med <- median(lib)
+  mt  <- grep("^MT-", rownames(counts), value = TRUE)
+  pct_mito <- if (length(mt)) round(100 * colSums(counts[mt, , drop = FALSE]) / lib, 2) else NA_real_
+  tab <- data.frame(
+    sample            = colnames(counts),
+    group             = as.character(meta[[grp]]),
+    library_size      = lib,
+    genes_detected    = det,
+    pct_of_median_lib = round(100 * lib / med, 1),
+    pct_mito_reads    = pct_mito,
+    flag = ifelse(lib < hard * med, "<20% median (removal candidate)",
+           ifelse(lib < flag * med, "<50% median (flagged)", "")),
+    retained = TRUE, # flagged samples are retained, not auto-removed
+    row.names = NULL)
+  utils::write.table(tab, file.path(CONFIG$dirs$tables, paste0("qc_persample_", ds$name, ".tsv")),
+                     sep = "\t", quote = FALSE, row.names = FALSE)
+  tab
+}
+```
+
+```{r lib_detection}
+# 2 Library size & detection distributions, split by group
+plot_lib_detection <- function(ds) {
+  grp <- ds$spec$group_col
+  df <- data.frame(sample = colnames(ds$counts),
+                   group  = ds$meta[[grp]],
+                   library_size    = colSums(ds$counts),
+                   genes_detected  = colSums(ds$counts > 0))
+  p1 <- ggplot(df, aes(group, library_size, fill = group)) +
+    geom_boxplot(alpha = .8, outlier.size = .6) +
+    scale_y_log10(labels = scales::label_number(scale_cut = scales::cut_short_scale())) +
+    labs(title = "Library size by group", x = NULL, y = "Total counts (log10)") +
+    nice_theme() + theme(legend.position = "none", axis.text.x = element_text(angle = 30, hjust = 1))
+  p2 <- ggplot(df, aes(group, genes_detected, fill = group)) +
+    geom_boxplot(alpha = .8, outlier.size = .6) +
+    labs(title = "Genes detected by group", x = NULL, y = "# genes with count > 0") +
+    nice_theme() + theme(legend.position = "none", axis.text.x = element_text(angle = 30, hjust = 1))
+  patchwork::wrap_plots(p1, p2, nrow = 1)
+}
+
+```
+
+```{r voom}
+# 3 voom mean-variance trend  (needs save.plot=TRUE in process_dataset)
+# A well-behaved trend = decreasing curve.
+# A hook or flat tail flags residual heteroscedasticity / bad filtering.
+plot_voom_trend <- function(res) {
+  xy <- res$v$voom.xy; ln <- res$v$voom.line
+  if (is.null(xy)) { message("voom.xy missing — set save.plot=TRUE in process_dataset."); return(NULL) }
+  ggplot() +
+    geom_point(aes(xy$x, xy$y), size = .35, alpha = .25, colour = "grey40") +
+    geom_line(aes(ln$x, ln$y), colour = "#c44e52", linewidth = 1) +
+    labs(title = paste0("voom mean-variance trend — ", res$spec$label),
+         x = "log2( count + 0.5 )", y = "sqrt( residual SD )") + nice_theme()
+}
+```
+
+```{r rle}
+# 4 RLE (Relative Log Expression)
+# Each sample's logCPM minus the per-gene median.
+# Boxes should sit on 0 with similar spread.
+# A shifted or wide box flags a problem sample. Ordered by group.
+plot_rle <- function(res, ds, max_label = 0) {
+  E   <- res$logcpm
+  rle <- E - matrixStats::rowMedians(E)
+  grp <- ds$meta[[ds$spec$group_col]]
+  ord <- order(grp)
+  long <- data.frame(
+    sample = factor(rep(colnames(rle)[ord], each = nrow(rle)),
+                    levels = colnames(rle)[ord]),
+    group  = rep(grp[ord], each = nrow(rle)),
+    value  = as.vector(rle[, ord]))
+  ggplot(long, aes(sample, value, fill = group)) +
+    geom_boxplot(outlier.shape = NA, linewidth = .2) +
+    geom_hline(yintercept = 0, colour = "grey30") +
+    coord_cartesian(ylim = c(-2, 2)) +
+    labs(title = paste0("RLE — ", res$spec$label),
+         subtitle = "Boxes centred on 0 with similar spread = clean", x = NULL, y = "Relative log expression") +
+    nice_theme() + theme(axis.text.x = element_blank(), axis.ticks.x = element_blank())
+}
+```
+
+```{r pca}
+# 5 PCA (on the visualization matrix.
+# It is batch-removed if the dataset declared a batch, so groups are shown on the cleaned view).
+
+run_pca <- function(mat, n_top = 2000) {
+  tv <- order(matrixStats::rowVars(mat), decreasing = TRUE)[seq_len(min(n_top, nrow(mat)))]
+  p  <- prcomp(t(mat[tv, ]))
+  list(scores = p$x, var_exp = round(100 * p$sdev^2 / sum(p$sdev^2), 1))
+}
+
+plot_pca <- function(res, ds, color_col = ds$spec$group_col, pal = NULL, use_viz = TRUE) {
+  mat <- if (use_viz) res$logcpm_viz else res$logcpm
+  pc  <- run_pca(mat)
+  df  <- data.frame(PC1 = pc$scores[, 1], PC2 = pc$scores[, 2], ds$meta)
+  g <- ggplot(df, aes(PC1, PC2, color = .data[[color_col]])) +
+    geom_point(size = 3, alpha = .9) +
+    labs(title = paste0("PCA — ", res$spec$label),
+         x = paste0("PC1 (", pc$var_exp[1], "%)"), y = paste0("PC2 (", pc$var_exp[2], "%)")) +
+    nice_theme()
+  if (!is.null(pal)) g <- g + scale_color_manual(values = pal)
+  g
+}
+```
+
+```{r pc_covariate_assoc}
+# 6 PC vs covariate association.
+# For each top PC and each covariate, R^2 = fraction of that PC's
+# variance explained by the covariate (lm(PC ~ covar)).
+# Uses the RAW model-space logCPM (NOT batch-removed) so real drivers show.
+# If cohort/age/library dominate PC1, that JUSTIFIES the design formula.
+pc_covariate_assoc <- function(res, ds, n_pc = 5) {
+  pc <- run_pca(res$logcpm) # raw, model-space
+  scores <- pc$scores[, seq_len(min(n_pc, ncol(pc$scores))), drop = FALSE]
+  colnames(scores) <- paste0("PC", seq_len(ncol(scores)))
+
+  meta <- ds$meta
+  covars <- data.frame(row.names = rownames(meta))
+  for (cn in colnames(meta)) {
+    x <- meta[[cn]]; if (is.character(x)) x <- factor(x)
+    ok <- (is.factor(x) && nlevels(droplevels(x)) > 1) || (is.numeric(x) && length(unique(x)) > 1)
+    if (ok) covars[[cn]] <- x
+  }
+  covars$library_size <- colSums(ds$counts) # technical covariates
+  covars$detect_rate  <- colSums(ds$counts > 0)
+
+  grid <- expand.grid(PC = colnames(scores), covar = colnames(covars),
+                      KEEP.OUT.ATTRS = FALSE, stringsAsFactors = FALSE)
+  grid$r2 <- NA_real_; grid$p <- NA_real_
+  for (i in seq_len(nrow(grid))) {
+    s <- summary(lm(scores[, grid$PC[i]] ~ covars[[grid$covar[i]]]))
+    grid$r2[i] <- s$r.squared
+    f <- s$fstatistic
+    grid$p[i]  <- if (!is.null(f)) stats::pf(f[1], f[2], f[3], lower.tail = FALSE) else NA_real_
+  }
+  grid$PC    <- factor(grid$PC, levels = colnames(scores))
+  grid$covar <- factor(grid$covar, levels = rev(colnames(covars)))
+  list(table = grid, var_exp = pc$var_exp)
+}
+
+plot_pc_covariate <- function(assoc, res) {
+  ve <- assoc$var_exp
+  lab <- levels(assoc$table$PC)
+  x_labs <- setNames(paste0(lab, "\n(", ve[seq_along(lab)], "%)"), lab)
+  ggplot(assoc$table, aes(PC, covar, fill = r2)) +
+    geom_tile(colour = "white") +
+    geom_text(aes(label = sprintf("%.2f", r2)), size = 3) +
+    scale_fill_gradient(low = "white", high = "#c44e52", limits = c(0, 1), name = expression(R^2)) +
+    scale_x_discrete(labels = x_labs) +
+    labs(title = paste0("PC ~ covariate association — ", res$spec$label),
+         subtitle = "R2 = variance of each PC explained by the covariate", x = NULL, y = NULL) +
+    nice_theme()
+}
+
+# Text read-out of the PC~covariate association (Section 7):
+# For each top PC, name the dominant covariate and state whether it is already in the design - which is what justifies (or challenges) the model.
+# Uses RAW model-space PCA so true drivers are visible even when the cleaned PCA looks resolved.
+interpret_pc_covariate <- function(assoc, res, top_pc = 3) {
+  tab <- assoc$table; ve <- assoc$var_exp
+  design_vars <- all.vars(res$spec$design)
+  cat(sprintf("\n[PC~covariate] %s - interpretation:\n", res$spec$label))
+  for (pcn in levels(tab$PC)[seq_len(min(top_pc, nlevels(tab$PC)))]) {
+    rows <- tab[tab$PC == pcn, ]; rows <- rows[order(-rows$r2), ]; top <- rows[1, ]
+    idx <- as.integer(sub("PC", "", pcn))
+    in_model <- as.character(top$covar) %in% design_vars
+    cat(sprintf("  %s (%.1f%% var): dominated by '%s' (R2=%.2f, p=%.1e) -> %s\n",
+                pcn, ve[idx], as.character(top$covar), top$r2, top$p,
+                if (in_model) "already adjusted for in the design (good)"
+                else "NOT in the design - add it or justify the omission"))
+  }
+  invisible(NULL)
+}
+```
+
+```{r sex_check}
+# 7 Sex check
+# Silently skips if no sex column or markers absent, so it never breaks a dataset that lacks them
+sex_check <- function(res, ds, sex_col = "sex") {
+  meta <- ds$meta; logcpm <- res$logcpm
+  if (!sex_col %in% colnames(meta)) { cat("[sex_check] no sex column — skipped\n"); return(invisible(NULL)) }
+  yk <- intersect(c("RPS4Y1","UTY","DDX3Y"), rownames(logcpm)); xk <- intersect("XIST", rownames(logcpm))
+  if (!length(yk) || !length(xk)) { cat("[sex_check] markers absent — skipped\n"); return(invisible(NULL)) }
+  inferred <- ifelse(colMeans(logcpm[yk, , drop = FALSE]) > logcpm[xk[1], ], "M", "F")
+  mm <- rownames(meta)[substr(toupper(meta[[sex_col]]), 1, 1) != inferred]
+  cat("[sex_check] recorded vs inferred:\n"); print(table(recorded = meta[[sex_col]], inferred = inferred))
+  if (length(mm)) cat("[WARNING] possible sample swap:", paste(mm, collapse = ", "), "\n")
+  invisible(list(inferred = inferred, mismatch = mm))
+}
+```
+
+```{r marker_control}
+# 8 Marker control
+# Grades each marker set against its expected direction, across every contrast of the dataset
+marker_report <- function(res, ds) {
+  # (a) tissue-identity: muscle markers should be top-expressed
+  expr_rank <- rank(rowMeans(res$logcpm)) / nrow(res$logcpm) * 100
+  mus <- intersect(MARKER_SETS$muscle$genes, names(expr_rank))
+  cat(sprintf("[%s] muscle-marker expression percentile (expect ~high):\n", res$spec$label))
+  print(round(sort(expr_rank[mus], decreasing = TRUE), 1))
+
+  # (b) directional markers across all contrasts
+  long <- purrr::imap_dfr(res$deg, function(d, contrast) {
+    purrr::imap_dfr(MARKER_SETS, function(set, set_name) {
+      g <- intersect(set$genes, d$gene)
+      if (!length(g)) return(NULL)
+      dd <- d[match(g, d$gene), ]
+      data.frame(contrast = contrast, set = set_name, expect = set$expect,
+                 gene = g, logFC = dd$logFC, adj.P = dd$adj.P.Val)
+    })
+  }) |> dplyr::filter(set != "muscle")
+
+  # verdict: fraction of genes matching expected sign per set x contrast
+  verdict <- long |>
+    dplyr::mutate(match = dplyr::case_when(
+      expect == "up"   & logFC > 0 ~ TRUE,
+      expect == "down" & logFC < 0 ~ TRUE,
+      TRUE ~ FALSE)) |>
+    dplyr::group_by(contrast, set, expect) |>
+    dplyr::summarise(pct_expected = round(100 * mean(match), 0),
+                     mean_logFC = round(mean(logFC), 2), .groups = "drop")
+  cat("\nDirectional control verdict (pct genes matching expected sign):\n")
+  print(as.data.frame(verdict), row.names = FALSE)
+
+  plt <- ggplot(long, aes(contrast, gene, fill = logFC)) +
+    geom_tile(colour = "white") +
+    scale_fill_gradient2(low = "#4c72b0", mid = "white", high = "#c44e52", midpoint = 0) +
+    facet_grid(set ~ ., scales = "free_y", space = "free_y") +
+    labs(title = paste0("Marker controls — ", res$spec$label),
+         subtitle = "mito: expect blue (down). atrophy/immune: expect red (up)", x = NULL, y = NULL) +
+    nice_theme() + theme(axis.text.x = element_text(angle = 30, hjust = 1))
+  invisible(list(table = long, verdict = verdict, plot = plt))
+}
+```
+
+```{r run_qc}
+# 9 Run QC
+qc_panel <- function(name) {
+  ds  <- datasets[[name]]; res <- results[[name]]
+  cat(strrep("=", 70), "\n")
+  summ   <- qc_text_summary(ds)
+  assoc  <- pc_covariate_assoc(res, ds)
+  interpret_pc_covariate(assoc, res)
+  markers<- marker_report(res, ds)
+  sx     <- sex_check(res, ds)
+  list(
+    summary      = summ,
+    qc_table     = qc_sample_table(ds),
+    libdet_plot  = plot_lib_detection(ds),
+    voom_plot    = plot_voom_trend(res),
+    rle_plot     = plot_rle(res, ds),
+    pca_plot     = plot_pca(res, ds),
+    assoc_plot   = plot_pc_covariate(assoc, res),
+    assoc_table  = assoc$table,
+    marker_plot  = markers$plot,
+    marker_verdict = markers$verdict,
+    sex          = sx
+  )
+}
+```
+
+```{r qc_panel, fig.width=12, fig.height=6}
+qc_sarc <- qc_panel("sarcopenia")
+qc_myo  <- qc_panel("myositis")
+
+# Per-sample QC tables (flagged != removed; full tables in tables/)
+knitr::kable(head(qc_sarc$qc_table, 12), caption = "Per-sample QC - Sarcopenia (first 12; flagged samples retained, full table in tables/)")
+knitr::kable(head(qc_myo$qc_table, 12),  caption = "Per-sample QC - Myositis (first 12; flagged samples retained, full table in tables/)")
+
+# Sarcopenia
+qc_sarc$libdet_plot
+qc_sarc$voom_plot
+qc_sarc$rle_plot
+qc_sarc$pca_plot
+qc_sarc$assoc_plot
+qc_sarc$marker_plot
+
+# Myositis
+qc_myo$libdet_plot
+qc_myo$voom_plot
+qc_myo$rle_plot
+qc_myo$pca_plot
+qc_myo$assoc_plot
+qc_myo$marker_plot
+```
+
+### Part 3 Sarcopenia Severity-Gradient
+
+Sarcopenia is not binary, so EWGSOP2 grades it by how many criteria fail. We encode an ordinal severity and test ffor a MONOTONIC trend across it.
+
+```{r severity_map}
+# 0 Ordinal severity map
+# declarative — belongs conceptually in the registry;
+# healthy=0, single deficit=1, both mass+function=2.
+SARC_SEVERITY <- c(healthy = 0,
+                   low_muscle_mass_only = 1,
+                   low_strength_or_perf_only = 1,
+                   sarcopenia = 2)
+SARC_ORDER <- c("healthy","low_muscle_mass_only","low_strength_or_perf_only","sarcopenia")
+ 
+# Cached Hallmark fetch (centralised properly in Part 5.
+# Local copy so Part 3 runs alone)
+get_hallmark <- function() {
+  h <- ckpt_load("pw_hallmark")
+  if (is.null(h)) {
+    hm <- msigdbr::msigdbr(species = "Homo sapiens", db_species = "HS", collection = "H")
+    h  <- split(hm$gene_symbol, hm$gs_name); ckpt_save(h, "pw_hallmark")
+  }
+  h
+}
+```
+
+```{r trend_test}
+# 1 Trend test
+run_trend <- function(name = "sarcopenia",
+                      severity_map = SARC_SEVERITY,
+                      adjust = c("cohort_center","age")) {
+  ds <- datasets[[name]]; meta <- ds$meta
+  sev  <- severity_map[as.character(meta[[ds$spec$group_col]])]
+  keep <- !is.na(sev)
+  for (a in adjust) keep <- keep & !is.na(meta[[a]])
+  meta   <- droplevels(meta[keep, , drop = FALSE])
+  counts <- ds$counts[, keep, drop = FALSE]
+  meta$severity <- as.numeric(sev[keep])
+ 
+  design <- model.matrix(reformulate(c("severity", adjust)), data = meta)
+  dge  <- edgeR::DGEList(counts)
+  k    <- edgeR::filterByExpr(dge, design = design)
+  dge  <- edgeR::calcNormFactors(dge[k, , keep.lib.sizes = FALSE])
+  v    <- limma::voomWithQualityWeights(dge, design, plot = FALSE)
+  fit  <- limma::eBayes(limma::lmFit(v, design))
+  tt   <- limma::topTable(fit, coef = "severity", number = Inf, sort.by = "none") |>
+            tibble::rownames_to_column("gene")
+  message(sprintf("[trend] %d samples across severity {%s}; %d genes tested",
+                  ncol(counts), paste(sort(unique(meta$severity)), collapse = ","), nrow(tt)))
+  list(tt = tt, v = v, meta = meta, logcpm = v$E,
+       group_col = ds$spec$group_col, order = intersect(SARC_ORDER, levels(meta[[ds$spec$group_col]])))
+}
+ 
+trend_summary <- function(tr, fdr = CONFIG$de$fdr) {
+  sig <- tr$tt[tr$tt$adj.P.Val < fdr, ]
+  cat(sprintf("Trend genes at FDR<%.2f: %d  (up-with-severity %d / down %d)\n",
+              fdr, nrow(sig), sum(sig$logFC > 0), sum(sig$logFC < 0)))
+  cat("Note: 'logFC' here = change in log2-CPM per severity step (slope), not a two-group fold-change.\n")
+  invisible(sig)
+}
+```
+
+```{r sarc_module_score}
+# 2 Per sample module score - mean z-scored expression over a gene set
+module_score <- function(logcpm, genes) {
+  g <- intersect(genes, rownames(logcpm)); if (!length(g)) return(rep(NA, ncol(logcpm)))
+  z <- t(scale(t(logcpm[g, , drop = FALSE])))
+  colMeans(z, na.rm = TRUE)
+}
+```
+
+```{r dose_response}
+# 3 Dose response of biological modules across the ordered groups
+# OXPOS should decline monotonically (the shared metabolic axis)
+# Antrophy should rise. 
+plot_dose_response <- function(tr,
+                               sets = NULL) {
+  hm <- get_hallmark()
+  if (is.null(sets)) sets <- list(
+    OXPHOS       = hm[["HALLMARK_OXIDATIVE_PHOSPHORYLATION"]],
+    Atrophy_UPS  = MARKER_SETS$atrophy$genes,
+    Immune       = MARKER_SETS$immune$genes,
+    FattyAcidOx  = hm[["HALLMARK_FATTY_ACID_METABOLISM"]])
+  grp <- factor(tr$meta[[tr$group_col]], levels = tr$order)
+  df <- purrr::imap_dfr(sets, function(g, nm)
+    data.frame(set = nm, group = grp, score = module_score(tr$logcpm, g)))
+  df$set <- factor(df$set, levels = names(sets))
+  ggplot(df, aes(group, score, fill = group)) +
+    geom_boxplot(alpha = .8, outlier.size = .5) +
+    stat_summary(fun = median, geom = "line", aes(group = 1), colour = "grey20", linewidth = .6) +
+    facet_wrap(~ set, scales = "free_y") +
+    labs(title = "Module dose-response across sarcopenia severity",
+         subtitle = "OXPHOS/fatty-acid expected to decline. atrophy expected to rise",
+         x = NULL, y = "Module score (mean z)") +
+    nice_theme() + theme(legend.position = "none", axis.text.x = element_text(angle = 25, hjust = 1))
+}
+```
+
+```{r trend_gene_heatmap}
+# 4 Trend gene heatmap - top |t| genes, mean z per ordered group.
+plot_trend_heatmap <- function(tr, n = 40) {
+  top <- tr$tt |> dplyr::arrange(dplyr::desc(abs(t))) |> dplyr::slice_head(n = n) |> dplyr::pull(gene)
+  grp <- factor(tr$meta[[tr$group_col]], levels = tr$order)
+  z   <- t(scale(t(tr$logcpm[top, , drop = FALSE])))
+  grp_mean <- sapply(levels(grp), function(g) rowMeans(z[, grp == g, drop = FALSE]))
+  pheatmap::pheatmap(grp_mean, cluster_cols = FALSE, clustering_method = "ward.D2",
+                     color = colorRampPalette(rev(RColorBrewer::brewer.pal(9, "RdBu")))(100),
+                     main = sprintf("Top %d trend genes (mean z by severity group)", n),
+                     fontsize_row = 7)
+}
+```
+
+```{r run_trend_gsea}
+# 5 Pathway level trend - GSEA on the trend t-ranked list
+# Adds MitoCarta too.
+run_trend_gsea <- function(tr, fdr = CONFIG$gsea$fdr_exploratory, plot = TRUE) {
+  hm <- get_hallmark()
+  sets <- hm
+  if (file.exists(CONFIG$paths$mitocarta) && have_readxl) {
+    mc <- readxl::read_excel(CONFIG$paths$mitocarta, sheet = "A Human MitoCarta3.0")
+    sets[["MITOCARTA_ALL"]] <- unique(mc$Symbol)
+  }
+  r  <- sort(setNames(tr$tt$t, tr$tt$gene), decreasing = TRUE); r <- r[!is.na(r)]
+  gs <- fgsea::fgsea(sets, r, minSize = CONFIG$gsea$minSize, maxSize = CONFIG$gsea$maxSize, eps = 0) |>
+        tibble::as_tibble() |> dplyr::arrange(padj)
+  if (plot) {
+    sig <- gs |> dplyr::filter(padj < fdr) |>
+      dplyr::mutate(pathway = gsub("HALLMARK_", "", pathway),
+                    pathway = factor(pathway, levels = pathway[order(NES)]),
+                    dir = ifelse(NES > 0, "Up with severity", "Down with severity"))
+    print(ggplot(sig, aes(NES, pathway, fill = dir)) + geom_col(alpha = .9) + geom_vline(xintercept = 0) +
+      scale_fill_manual(values = c(`Up with severity` = "#c44e52", `Down with severity` = "#4c72b0"), name = NULL) +
+      labs(title = "Hallmark trend across sarcopenia severity", x = "NES (severity trend)", y = NULL) +
+      nice_theme())
+  }
+  gs
+}
+```
+
+```{r compare_subphenotypes}
+# 6 Sub-phenotype dissection
+compare_subphenotypes <- function(res = res_sarc, lfc = CONFIG$de$lfc, label_n = 12) {
+  mass <- res$deg$LowMass_vs_Healthy;  str <- res$deg$LowStrength_vs_Healthy
+  m <- dplyr::inner_join(
+    dplyr::select(mass, gene, lfc_mass = logFC, p_mass = adj.P.Val),
+    dplyr::select(str,  gene, lfc_str  = logFC, p_str  = adj.P.Val), by = "gene")
+  m$class <- dplyr::case_when(
+    abs(m$lfc_mass) > lfc & abs(m$lfc_str) > lfc & sign(m$lfc_mass) == sign(m$lfc_str) ~ "shared",
+    abs(m$lfc_mass) > lfc & abs(m$lfc_str) <= lfc ~ "mass-specific",
+    abs(m$lfc_str)  > lfc & abs(m$lfc_mass) <= lfc ~ "strength-specific",
+    abs(m$lfc_mass) > lfc & abs(m$lfc_str) > lfc & sign(m$lfc_mass) != sign(m$lfc_str) ~ "divergent",
+    TRUE ~ "ns")
+  r <- cor(m$lfc_mass, m$lfc_str, method = "spearman", use = "complete.obs")
+  cat(sprintf("Mass-axis vs strength-axis logFC Spearman r = %.2f\n", r))
+  print(table(m$class))
+  lab <- m |> dplyr::filter(class != "ns") |>
+    dplyr::mutate(mag = abs(lfc_mass) + abs(lfc_str)) |>
+    dplyr::slice_max(mag, n = label_n)
+  pal <- c(shared = "#8172b2", `mass-specific` = "#c44e52",
+           `strength-specific` = "#55a868", divergent = "#e07b39", ns = "grey85")
+  ggplot(m, aes(lfc_mass, lfc_str, color = class)) +
+    geom_hline(yintercept = 0, colour = "grey70") + geom_vline(xintercept = 0, colour = "grey70") +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey60") +
+    geom_point(size = 1, alpha = .5) +
+    ggrepel::geom_text_repel(data = lab, aes(label = gene), size = 2.8, max.overlaps = 20) +
+    scale_color_manual(values = pal, name = NULL) +
+    labs(title = "Muscle-mass axis vs strength axis",
+         subtitle = sprintf("Each gene's logFC vs healthy, Spearman r = %.2f", r),
+         x = "logFC  Low-mass vs Healthy", y = "logFC  Low-strength vs Healthy") +
+    nice_theme()
+}
+```
+
+```{r trend, fig.width=11, fig.height=7}
+tr <- run_trend()               # ordinal severity trend test
+trend_summary(tr)
+plot_dose_response(tr)          # OXPHOS/fatty-acid down, atrophy up across severity
+plot_trend_heatmap(tr, n = 40)  # monotonic gradients
+run_trend_gsea(tr)              # pathway-level trend (+ MitoCarta if present)
+compare_subphenotypes()         # mass axis vs strength axis
+```
+
+### Part 4 Cell composition estimation + cofounder sensitivity
+
+```{r marker_signature}
+# 0 Marker signatures
+CELL_SIGNATURES <- list(
+  T_cell       = c("CD3D","CD3E","CD3G","CD2","CD8A","CD8B","CD4","IL7R"),
+  B_cell       = c("CD19","MS4A1","CD79A","CD79B"),
+  Plasma_cell  = c("MZB1","JCHAIN","DERL3","TNFRSF17","XBP1"),
+  Macrophage   = c("CD68","CD163","CSF1R","MRC1","LYZ","C1QA","C1QB"),
+  NK_cell      = c("NCAM1","KLRD1","NKG7","GNLY","KLRF1"),
+  Endothelial  = c("PECAM1","VWF","CDH5","CLDN5","EGFL7"),
+  Fibro_adipo  = c("COL1A1","COL1A2","LUM","PDGFRA","DCN","APOD"),
+                  # fibro-adipogenic (fat/fibrosis)
+  Myofiber     = c("ACTA1","MYH1","MYH2","TTN","CKM","MYL1","NEB")
+)
+IMMUNE_TYPES <- c("T_cell","B_cell","Plasma_cell","Macrophage","NK_cell")
+ 
+# self-contained module score (mean z over a gene set),
+# so this file doesn't depend on trend.R being sourced.
+.mod_score <- function(logcpm, genes) {
+  g <- intersect(genes, rownames(logcpm)); if (!length(g)) return(rep(NA_real_, ncol(logcpm)))
+  z <- t(scale(t(logcpm[g, , drop = FALSE]))); z[is.na(z)] <- 0
+  colMeans(z)
+}
+```
+
+```{r per_sample_scores}
+# 1 Per sample cell type scores + an aggregate immune-infiltration score
+cell_scores <- function(res, sigs = CELL_SIGNATURES) {
+  sc <- vapply(sigs, function(g) .mod_score(res$logcpm, g), numeric(ncol(res$logcpm)))
+  rownames(sc) <- colnames(res$logcpm)
+  as.data.frame(sc)
+}
+ 
+immune_score <- function(sc, types = IMMUNE_TYPES)
+  rowMeans(sc[, intersect(types, colnames(sc)), drop = FALSE])
+ 
+# convenience: scores for every dataset in one call
+cell_scores_all <- function() lapply(results, cell_scores)
+```
+
+```{r plot_composition}
+# 2 Visualise composition + motivate the adjustment
+# (a) immune score by group — should be high in myositis subtypes;
+# (b) immune vs OXPHOS module score — expect NEGATIVE
+# (infiltrate dilutes myofiber signal) which is exactly why we must adjust.
+plot_composition <- function(name, sc) {
+  ds <- datasets[[name]]; res <- results[[name]]
+  grp <- ds$meta[[ds$spec$group_col]]
+  imm <- immune_score(sc)
+  oxphos <- .mod_score(res$logcpm, get_oxphos_set())
+  df1 <- data.frame(group = grp, immune = imm)
+  p1 <- ggplot(df1, aes(group, immune, fill = group)) + geom_boxplot(alpha = .8, outlier.size = .5) +
+    labs(title = paste0("Immune infiltration score — ", ds$spec$label), x = NULL, y = "Immune score (mean z)") +
+    nice_theme() + theme(legend.position = "none", axis.text.x = element_text(angle = 25, hjust = 1))
+  df2 <- data.frame(immune = imm, oxphos = oxphos, group = grp)
+  r <- cor(df2$immune, df2$oxphos, method = "spearman")
+  p2 <- ggplot(df2, aes(immune, oxphos, color = group)) + geom_point(size = 2, alpha = .8) +
+    labs(title = sprintf("Immune vs OXPHOS (Spearman r = %.2f)", r),
+         subtitle = "Negative = infiltrate dilutes myofiber metabolism -> adjust for it",
+         x = "Immune score", y = "OXPHOS module score") + nice_theme()
+  patchwork::wrap_plots(p1, p2, nrow = 1)
+}
+ 
+get_oxphos_set <- function() {
+  h <- ckpt_load("pw_hallmark")
+  if (is.null(h)) { hm <- msigdbr::msigdbr(species="Homo sapiens", db_species="HS", collection="H")
+                    h <- split(hm$gene_symbol, hm$gs_name); ckpt_save(h, "pw_hallmark") }
+  h[["HALLMARK_OXIDATIVE_PHOSPHORYLATION"]]
+}
+```
+
+```{r de_adjusted}
+# 3 Re-run DE with composition covariate(s)
+# The disease-vs-control contrasts keep their coefficient names, so
+# spec$contrasts still apply — we only add nuisance columns.
+run_de_adjusted <- function(name, add) {
+  ds <- datasets[[name]]; spec <- ds$spec
+  meta <- ds$meta
+  add  <- add[rownames(meta), , drop = FALSE]
+  meta <- cbind(meta, add)
+  form <- stats::as.formula(paste(deparse(spec$design, width.cutoff = 500),
+                                  "+", paste(colnames(add), collapse = " + ")))
+  design <- model.matrix(form, meta); colnames(design) <- make.names(colnames(design))
+  dge  <- edgeR::DGEList(ds$counts)
+  keep <- edgeR::filterByExpr(dge, design = design)
+  dge  <- edgeR::calcNormFactors(dge[keep, , keep.lib.sizes = FALSE])
+  v    <- limma::voomWithQualityWeights(dge, design, plot = FALSE)
+  cm   <- limma::makeContrasts(contrasts = unname(spec$contrasts), levels = design)
+  colnames(cm) <- names(spec$contrasts)
+  fit  <- limma::eBayes(limma::contrasts.fit(limma::lmFit(v, design), cm))
+  lapply(setNames(colnames(cm), colnames(cm)), function(co)
+    limma::topTable(fit, coef = co, number = Inf, sort.by = "none") |>
+      tibble::rownames_to_column("gene"))
+}
+```
+
+```{r robustness_check}
+# 4 Robustness Check + comparisons
+# Does the metabolic axis survive composition adjustment?
+# Compare OXPHOS / fatty-acid / MitoCarta NES, unadjusted vs adjusted, for every disease contrast.
+# If NES stays strongly negative & significant, the shared metabolic axis is INTRINSIC, not an infiltration artefact.
+axis_robustness <- function(name, sc,
+                            adjust_types = IMMUNE_TYPES) {
+  h <- ckpt_load("pw_hallmark"); if (is.null(h)) { get_oxphos_set(); h <- ckpt_load("pw_hallmark") }
+  sets <- list(OXPHOS = h[["HALLMARK_OXIDATIVE_PHOSPHORYLATION"]],
+               FattyAcid = h[["HALLMARK_FATTY_ACID_METABOLISM"]])
+  if (file.exists(CONFIG$paths$mitocarta) && have_readxl) {
+    mc <- readxl::read_excel(CONFIG$paths$mitocarta, sheet = "A Human MitoCarta3.0")
+    sets$MitoCarta <- unique(mc$Symbol)
+  }
+  gsea_on <- function(deg_list) purrr::imap_dfr(deg_list, function(d, co) {
+    r <- sort(setNames(d$t, d$gene), decreasing = TRUE); r <- r[!is.na(r)]
+    fg <- fgsea::fgsea(sets, r, minSize = 10, maxSize = 1500, eps = 0)
+    data.frame(contrast = co, set = fg$pathway, NES = fg$NES, padj = fg$padj)
+  })
+ 
+  add <- as.data.frame(scale(sc[, adjust_types, drop = FALSE]))   # standardized covariates
+  unadj <- gsea_on(results[[name]]$deg)
+  adj   <- gsea_on(run_de_adjusted(name, add))
+  out <- dplyr::inner_join(
+    dplyr::rename(unadj, NES_unadj = NES, padj_unadj = padj),
+    dplyr::rename(adj,   NES_adj   = NES, padj_adj   = padj), by = c("contrast","set"))
+  # collinearity note per contrast: how much of immune score is disease-explained
+  out$name <- name
+  message("[axis_robustness] adjusted for: ", paste(adjust_types, collapse = ", "))
+  out
+}
+ 
+plot_axis_robustness <- function(rob) {
+  long <- tidyr::pivot_longer(rob, c(NES_unadj, NES_adj),
+                              names_to = "model", values_to = "NES")
+  long$model <- factor(dplyr::recode(long$model, NES_unadj = "unadjusted", NES_adj = "immune-adjusted"),
+                       levels = c("unadjusted","immune-adjusted"))
+  ggplot(long, aes(NES, contrast, color = model)) +
+    geom_vline(xintercept = 0, colour = "grey60") +
+    geom_line(aes(group = contrast), colour = "grey75") +
+    geom_point(size = 3) +
+    facet_wrap(~ set) +
+    scale_color_manual(values = c(unadjusted = "grey55", `immune-adjusted` = "#c44e52"), name = NULL) +
+    labs(title = "Metabolic axis before vs after immune-composition adjustment",
+         subtitle = "NES staying negative after adjustment = intrinsic, not infiltration artefact",
+         x = "NES", y = NULL) + nice_theme()
+}
+```
+
+```{r music}
+# 5 MuSiC with COARSE cell classes (to be added eventually)
+run_music_coarse <- function(bulk_counts, sc_eset, coarse_col = "coarse_type") {
+  if (!requireNamespace("MuSiC", quietly = TRUE))
+    stop("install MuSiC (xuranw/MuSiC) to use deconvolution")
+  # sc_eset must carry a COARSE label column (e.g. myofiber/immune/endo/fibro-adipo).
+  MuSiC::music_prop(bulk.mtx = as.matrix(bulk_counts),
+                    sc.sce  = sc_eset,
+                    clusters = coarse_col,
+                    samples = "sample_id")$Est.prop.weighted
+}
+```
+
+```{r composition, fig.width=11, fig.height=5}
+cs  <- cell_scores_all() # per-sample cell-type scores, both datasets
+plot_composition("myositis", cs$myositis)
+
+rob <- axis_robustness("myositis", cs$myositis)
+# OXPHOS/metabolic: unadjusted vs immune-adjusted
+print(rob[, c("contrast","set","NES_unadj","NES_adj","padj_adj")])
+plot_axis_robustness(rob)
+```
+
+### Part 5 TF Activity + multi-database enrichment
+
+We have 2 layers, but both read the SAME per-gene moderated program.
+
+ULM and GSEA are therefore **corroboration, not independent validation**, of that shared signal: agreement between them means one expression signal is visible in two summaries, not that two independent lines of evidence converge.
+
+1.  **TF activity**: decoupleR ULM over CollecTRI regulon
+
+2.  **Enrichment**: fgsea over Hallmark + Reactome + MitoCarta Pathways
+
+**TF-activity sanity check (Section 9).** TF-activity inference is only as good as the regulon and the tissue context, so it is benchmarked against expectation rather than taken on faith: immune regulators (STAT1, IRF1, NFKB1) should score *up* in myositis subtypes and near-zero in sarcopenia, while metabolic regulators (ESRRA, PPARGC1A, NRF1) should score *down* where oxidative capacity falls. These directional expectations are inspected in the focus-TF dot plot (Part 5b) and act as positive/negative controls. TFs backed by small regulons (`confidence = 'low'`) are interpreted cautiously.
+
+```{r cache}
+cache_or <- function(name, fn) { x <- ckpt_load(name); if (is.null(x)) { x <- fn(); ckpt_save(x, name) }; x }
+```
+
+```{r collectri}
+# 1 CollecTRI regulon + ULM TF-activity scoring
+# CollecTRI = signed TF->target network (mor = +1 activation / -1 repression);
+# activators and repressors are handled with these signed weights.
+# ULM regresses the per-gene moderated t on signed regulon membership
+# -> a SIGNED ACTIVITY score per TF.
+# IMPORTANT (Section 9): this score reflects the coordinated
+# direction of a TF's TARGET genes (inferred regulatory activity)
+# it is NOT a measurement of the TF's own mRNA/protein abundance.
+# minsize excludes regulons with < CONFIG$ulm$minsize targets in the tested universe
+# regulons that pass but stay small (< CONFIG$ulm$lowconf) are kept and flagged confidence = 'low'.
+collectri_net <- cache_or("collectri_net", function()
+  decoupleR::get_collectri(organism = "human", split_complexes = FALSE) |>
+    dplyr::select(source, target, mor) |> dplyr::distinct())
+ 
+net_for <- function(genes) dplyr::filter(collectri_net, target %in% genes)
+ 
+tf_contrast <- function(deg_tbl, net, cond) {
+  m <- matrix(deg_tbl$t, ncol = 1, dimnames = list(deg_tbl$gene, cond))
+  reg_n <- table(net$source) # regulon size in THIS gene universe
+  decoupleR::run_ulm(mat = m, network = net, .source = "source", .target = "target",
+                     .mor = "mor", minsize = CONFIG$ulm$minsize) |>
+    dplyr::filter(statistic == "ulm") |>
+    dplyr::mutate(adj_p = p.adjust(p_value, "BH"),
+                  direction  = ifelse(score > 0, "activated", "repressed"),
+                  n_targets  = as.integer(reg_n[source]),
+                  confidence = ifelse(n_targets < CONFIG$ulm$lowconf, "low", "ok"),
+                  condition  = cond) |>
+    dplyr::arrange(p_value)
+}
+```
+
+```{r deg_by_condition}
+# 2 5-Condition DEG List
+deg_by_condition <- function() {
+  myo <- setNames(lapply(c("IMNM","DM","AS","IBM"),
+                         function(s) results$myositis$deg[[paste0(s, "_vs_Control")]]),
+                  c("IMNM","DM","AS","IBM"))
+  c(list(Sarcopenia = results$sarcopenia$deg$Sarcopenia_vs_Healthy), myo)
+}
+ 
+# TF activity for every condition, then a TF x condition score matrix.
+tf_all <- function() {
+  degs <- deg_by_condition()
+  dplyr::bind_rows(purrr::imap(degs, function(d, cond) tf_contrast(d, net_for(d$gene), cond)))
+}
+ 
+build_score_mat <- function(tf_long) {
+  m <- tf_long |> dplyr::select(source, condition, score) |>
+    tidyr::pivot_wider(names_from = condition, values_from = score) |>
+    tibble::column_to_rownames("source") |> as.matrix()
+  m[stats::complete.cases(m), intersect(conds, colnames(m)), drop = FALSE]
+}
+```
+
+**Enrichment collections are complementary, not independent (Section 11).** Four gene-set resources are queried: MSigDB Hallmark, Reactome, GO:BP, and MitoCarta3.0. They overlap substantially in gene membership:
+
+-   Hallmark was built specifically to *reduce* redundancy across MSigDB, yet oxidative-phosphorylation genes still recur across Hallmark OXPHOS.
+
+-   Reactome respiratory-electron-transport,
+
+-   and the MitoCarta inventory.
+
+Agreement across them is therefore *corroboration that one metabolic signal is annotated in several databases*, not four independent confirmations. Metabolic-axis terms are selected by name-matching canonical oxidative/mitochondrial pathways (regex in `plot_metabolic_triangulation`) and then required to move concordantly; where the same leading-edge genes drive several hits, that shared membership is acknowledged (leading-edge analysis, Part 5b) rather than counted as extra evidence. Enrichment uses fgsea over the moderated-t ranking, extending the GSEA framework; only terms passing the exploratory FDR are shown, which is a display choice, not the full enrichment universe.
+
+```{r collections}
+# Gene-set collections.. Hallmark, Reactome, GO:BP and MitoCarta
+# msigdbr wrapper that tolerates the subcollection/subcategory API rename.
+# msigdbr wrapper that tolerates the subcollection/subcategory API rename.
+.msig <- function(collection, subcollection = NULL) {
+  args <- list(species = "Homo sapiens", db_species = "HS", collection = collection)
+  if (!is.null(subcollection)) args$subcollection <- subcollection
+  out <- tryCatch(do.call(msigdbr::msigdbr, args), error = function(e) {
+    if (!is.null(subcollection)) { args$subcollection <- NULL; args$subcategory <- subcollection }
+    do.call(msigdbr::msigdbr, args)
+  })
+  split(out$gene_symbol, out$gs_name)
+}
+get_hallmark <- function() cache_or("pw_hallmark", function() .msig("H"))
+get_reactome <- function() cache_or("pw_reactome", function() .msig("C2", "CP:REACTOME"))
+get_gobp     <- function() cache_or("pw_gobp",     function() .msig("C5", "GO:BP"))
+ 
+# MitoCarta: whole inventory + the MitoPathways sub-ontology (best-effort parse).
+get_mitocarta_all <- function() {
+  if (!(file.exists(CONFIG$paths$mitocarta) && have_readxl)) return(NULL)
+  mc <- readxl::read_excel(CONFIG$paths$mitocarta, sheet = "A Human MitoCarta3.0")
+  list(MITOCARTA_ALL = unique(mc$Symbol))
+}
+get_mitopathways <- function() {
+  if (!(file.exists(CONFIG$paths$mitocarta) && have_readxl)) return(NULL)
+  sheets <- readxl::excel_sheets(CONFIG$paths$mitocarta)
+  sh <- grep("MitoPathway", sheets, value = TRUE)[1]; if (is.na(sh)) return(NULL)
+  mp <- readxl::read_excel(CONFIG$paths$mitocarta, sheet = sh)
+  gene_col <- grep("gene", names(mp), ignore.case = TRUE, value = TRUE)[1]
+  path_col <- grep("MitoPathway|Pathway", names(mp), ignore.case = TRUE, value = TRUE)[1]
+  if (is.na(gene_col) || is.na(path_col)) return(NULL)
+  sets <- setNames(
+    lapply(mp[[gene_col]], function(s) trimws(unlist(strsplit(as.character(s), "[ ,;|]+")))),
+    mp[[path_col]])
+  sets <- sets[lengths(sets) >= 5]
+  if (!length(sets)) return(NULL)
+  sets
+}
+ 
+build_collections <- function(include = c("Hallmark","Reactome","MitoCarta")) {
+  coll <- list()
+  if ("Hallmark"  %in% include) coll$Hallmark <- get_hallmark()
+  if ("Reactome"  %in% include) coll$Reactome <- get_reactome()
+  if ("GO_BP"     %in% include) coll$GO_BP    <- get_gobp()
+  if ("MitoCarta" %in% include) {
+    mp <- get_mitopathways(); if (!is.null(mp)) coll$MitoPathways <- mp
+    ma <- get_mitocarta_all(); if (!is.null(ma)) coll$MitoCarta   <- ma
+    if (is.null(mp) && is.null(ma)) message("[MitoCarta] file/readxl unavailable — skipped")
+  }
+  coll
+}
+```
+
+```{r generic_enrichment}
+# 4 Generic Enrichment Engine - one call runs every collection
+run_enrichment <- function(ranks, collections, minSize = 10, maxSize = 1500) {
+  purrr::imap_dfr(collections, function(sets, coll) {
+    fg <- fgsea::fgsea(sets, ranks, minSize = minSize, maxSize = maxSize, eps = 0)
+    dplyr::mutate(tibble::as_tibble(fg), collection = coll)
+  })
+}
+
+# Enrichment summary table (Section 11): top terms per collection x condition with
+# NES, adjusted p, gene-set size and leading-edge gene count. n_leading exposes how
+# many genes actually drive each hit (redundancy is visible, not hidden).
+enrichment_top_table <- function(enr, fdr = CONFIG$gsea$fdr_exploratory, n_each = 8) {
+  enr |> dplyr::filter(padj < fdr) |>
+    dplyr::mutate(n_leading = lengths(leadingEdge)) |>
+    dplyr::group_by(collection, condition) |>
+    dplyr::slice_min(padj, n = n_each, with_ties = FALSE) |>
+    dplyr::ungroup() |>
+    dplyr::transmute(collection, condition, pathway,
+                     NES = round(NES, 2), padj = signif(padj, 2), size, n_leading) |>
+    dplyr::arrange(collection, condition, padj)
+}
+ 
+enrichment_all <- function(include = c("Hallmark","Reactome","MitoCarta")) {
+  key <- paste0("enrich_", paste(include, collapse = "_"))
+  cache <- ckpt_load(key); if (!is.null(cache)) return(cache)
+  coll <- build_collections(include); degs <- deg_by_condition()
+  out <- purrr::imap_dfr(degs, function(d, cond) {
+    r <- sort(setNames(d$t, d$gene), decreasing = TRUE); r <- r[!is.na(r)]
+    dplyr::mutate(run_enrichment(r, coll), condition = cond)
+  })
+  out$condition <- factor(out$condition, levels = conds)
+  ckpt_save(out, key); out
+}
+```
+
+```{r cross_database_check}
+# 5 Cross database triangulation of the metabolic axis
+# Picks canonical oxidative/mitochondrial terms from each database and
+# shows NES across all 5 conditions. Concordant repression across
+# multiple annotation databases = a metabolic axis that is CONSISTENT across
+# annotations and cohorts.
+# NOTE: these databases overlap in gene membership, so this is corroboration of one signal, not independent confirmation.
+plot_metabolic_triangulation <- function(enr, fdr = CONFIG$gsea$fdr_exploratory) {
+  pat <- "OXIDATIVE_PHOSPHOR|ELECTRON_TRANSPORT|RESPIRATORY_ELECTRON|CITRIC_ACID|TCA|OXPHOS|FATTY_ACID_(META|OXID)|MITOCARTA"
+  key <- enr |> dplyr::filter(grepl(pat, pathway, ignore.case = TRUE))
+  # keep, per collection, the most significant metabolic term (clean figure)
+  keep_terms <- key |> dplyr::group_by(collection, pathway) |>
+    dplyr::summarise(minp = min(padj, na.rm = TRUE), .groups = "drop") |>
+    dplyr::group_by(collection) |> dplyr::slice_min(minp, n = 3, with_ties = FALSE) |>
+    dplyr::pull(pathway)
+  d <- key |> dplyr::filter(pathway %in% keep_terms) |>
+    dplyr::mutate(term = paste0(substr(collection, 1, 4), ": ",
+                                gsub("HALLMARK_|REACTOME_|_", " ", pathway) |> trimws()),
+                  sig = ifelse(padj < fdr, "*", ""))
+  ggplot(d, aes(condition, term, fill = NES)) +
+    geom_tile(colour = "white") +
+    geom_text(aes(label = sig), vjust = .78, size = 5) +
+    scale_fill_gradient2(low = "#4c72b0", mid = "white", high = "#c44e52", midpoint = 0, name = "NES") +
+    labs(title = "Metabolic axis across annotation databases",
+         subtitle = "Blue = repressed; * = FDR-significant. Concordance across (overlapping) DBs = consistent axis (corroboration, not independent proof)",
+         x = NULL, y = NULL) +
+    nice_theme() + theme(axis.text.x = element_text(angle = 25, hjust = 1))
+}
+```
+
+```{r tf_plotting}
+# 6 TF Visualisation
+plot_tf_bar <- function(tf_tbl, title, n = 15) {
+  # 'top' defined explicitly (Section 10): the n most SIGNIFICANT (smallest BH FDR)
+  # TFs among activated and among repressed,
+  # shown separately - NOT top-by-effect-size.
+  top <- dplyr::bind_rows(
+    dplyr::slice_head(dplyr::arrange(dplyr::filter(tf_tbl, score > 0), adj_p), n = n),
+    dplyr::slice_head(dplyr::arrange(dplyr::filter(tf_tbl, score < 0), adj_p), n = n))
+  top$source <- factor(top$source, levels = top$source[order(top$score)])
+  ggplot(top, aes(score, source, fill = direction)) +
+    geom_col(alpha = .9) + geom_vline(xintercept = 0) +
+    scale_fill_manual(values = dir_colors, name = "TF activity") +
+    labs(title = paste0("Top TFs: ", title),
+         subtitle = sprintf("n=%d most FDR-significant per direction | red = activated, blue = repressed | x = signed ULM score", n),
+         x = "ULM activity score (signed; + activated / - repressed)", y = NULL) + nice_theme()
+}
+ 
+plot_tf_heatmap <- function(tf_long, subtypes = c("IMNM","DM","AS","IBM"), n_each = 20) {
+  d <- dplyr::filter(tf_long, condition %in% subtypes)
+  cand <- unique(unlist(lapply(split(d, d$condition),
+                               function(x) dplyr::slice_head(dplyr::filter(x, adj_p < 0.05), n = n_each)$source)))
+  mat <- d |> dplyr::filter(source %in% cand) |> dplyr::select(source, condition, score) |>
+    tidyr::pivot_wider(names_from = condition, values_from = score) |>
+    tibble::column_to_rownames("source") |> as.matrix()
+  mat <- mat[, intersect(subtypes, colnames(mat)), drop = FALSE]
+  lim <- max(abs(mat), na.rm = TRUE)                        # symmetric breaks centred on 0
+  pheatmap::pheatmap(mat, cluster_cols = FALSE, clustering_method = "ward.D2",
+                     color = colorRampPalette(rev(RColorBrewer::brewer.pal(9, "RdBu")))(100),
+                     breaks = seq(-lim, lim, length.out = 101),
+                     main = "ULM TF score (red=activated, blue=repressed) - myositis", fontsize_row = 8)
+}
+```
+
+```{r build_tf_objects}
+# 7 Build the objects
+tf_long   <- cache_or("tf_long", tf_all)
+score_mat <- build_score_mat(tf_long)
+tf_sarc   <- dplyr::filter(tf_long, condition == "Sarcopenia")
+tf_myo    <- dplyr::filter(tf_long, condition %in% c("IMNM","DM","AS","IBM"))
+net_sarc  <- net_for(rownames(results$sarcopenia$logcpm))
+net_myo   <- net_for(rownames(results$myositis$logcpm))
+ 
+cat(sprintf("[functional] TFs scored in all 5 conditions: %d\n", nrow(score_mat)))
+# TF significance basis (Section 10):
+# BH-adjusted p (adj_p) from the per-condition ULM
+# fit; adj_p < 0.05 defines 'significant'. Counts below are PRE-concordance.
+# The cross-cohort concordance filter (Gate C, Part 6) reports the AFTER count.
+sig_by_cond <- tapply(tf_long$adj_p, tf_long$condition, function(pv) sum(pv < 0.05, na.rm = TRUE))
+cat("[functional] significant TFs (BH FDR<0.05) per condition, pre-concordance:\n")
+print(sig_by_cond[intersect(conds, names(sig_by_cond))])
+if ("confidence" %in% names(tf_long))
+  cat(sprintf("[functional] low-confidence TFs (regulon < %d targets): %d of %d scored rows\n",
+              CONFIG$ulm$lowconf, sum(tf_long$confidence == "low", na.rm = TRUE), nrow(tf_long)))
+```
+
+```{r functional, fig.width=11, fig.height=7}
+plot_tf_bar(tf_sarc, "Sarcopenia vs Healthy")
+plot_tf_heatmap(tf_long)
+
+enr <- enrichment_all(include = c("Hallmark","Reactome","MitoCarta"))
+plot_metabolic_triangulation(enr)
+```
+
+```{r enrichment_table}
+knitr::kable(enrichment_top_table(enr),
+             caption = sprintf("Top enriched terms per collection x condition (fgsea, padj < %.2f). NES = normalised enrichment score; size = genes tested; n_leading = leading-edge genes driving the hit.", CONFIG$gsea$fdr_exploratory))
+```
+
+### Part 5b
+
+(1) leading-edge genes driving the metabolic axis
+(2) PROGENy signalling-pathway activity (footprint-based, like ULM)
+(3) significance-aware TF dot plot
+(4) supplementary-table export
+
+```{r leading_edge}
+# 1 Leading edge genes for a pathway
+pathway_leading_edge <- function(pathway = "HALLMARK_OXIDATIVE_PHOSPHORYLATION",
+                                 min_diseases = 4) {
+  hm   <- get_hallmark(); stopifnot(pathway %in% names(hm))
+  degs <- deg_by_condition()
+  le <- lapply(degs, function(d) {
+    r  <- sort(setNames(d$t, d$gene), decreasing = TRUE); r <- r[!is.na(r)]
+    fg <- fgsea::fgsea(hm[pathway], r, minSize = 10, maxSize = 1500, eps = 0)
+    fg$leadingEdge[[1]]
+  })
+  freq <- sort(table(unlist(le)), decreasing = TRUE)
+  core <- names(freq)[freq >= min_diseases]
+  mat  <- sapply(degs, function(d) setNames(d$logFC, d$gene)[core])
+  message(sprintf("[leading-edge] %s: %d genes in leading edge of >=%d/%d diseases",
+                  pathway, length(core), min_diseases, length(degs)))
+  list(core = core, freq = freq, logFC = mat)
+}
+ 
+plot_leading_edge <- function(le, title = "OXPHOS leading-edge drivers (logFC)") {
+  m <- le$logFC[, conds, drop = FALSE]
+  m <- m[order(rowMeans(m)), , drop = FALSE]
+  lim <- max(abs(m), na.rm = TRUE)
+  pheatmap::pheatmap(m, cluster_rows = FALSE, cluster_cols = FALSE,
+                     color = colorRampPalette(rev(RColorBrewer::brewer.pal(9, "RdBu")))(100),
+                     breaks = seq(-lim, lim, length.out = 101),
+                     main = title, fontsize_row = 7)
+}
+```
+
+```{r progen_signalling}
+# 2 PROGENy signalling pathway activity
+get_progeny <- function() cache_or("progeny_net", function()
+  decoupleR::get_progeny(organism = "human", top = 500))
+ 
+build_t_matrix <- function() {
+  degs   <- deg_by_condition()
+  common <- Reduce(intersect, lapply(degs, function(d) d$gene))
+  m <- sapply(degs, function(d) setNames(d$t, d$gene)[common])
+  m[, conds, drop = FALSE]
+}
+ 
+run_progeny <- function() {
+  net <- get_progeny(); tm <- build_t_matrix()
+  decoupleR::run_mlm(mat = tm, network = net, .source = "source",
+                     .target = "target", .mor = "weight", minsize = 5) |>
+    dplyr::filter(statistic == "mlm") |>
+    dplyr::mutate(condition = factor(condition, levels = conds),
+                  adj_p = p.adjust(p_value, "BH"))
+}
+ 
+plot_progeny <- function(prog) {
+  lim <- max(abs(prog$score), na.rm = TRUE)
+  prog$source <- factor(prog$source, levels = rev(sort(unique(prog$source))))
+  ggplot(prog, aes(condition, source, fill = score)) +
+    geom_tile(colour = "white") +
+    geom_text(aes(label = ifelse(adj_p < 0.05, "*", "")), vjust = .78, size = 5) +
+    scale_fill_gradient2(low = "#4c72b0", mid = "white", high = "#c44e52",
+                         midpoint = 0, limits = c(-lim, lim), name = "activity") +
+    labs(title = "PROGENy signalling-pathway activity",
+         subtitle = "Red = activated; * = FDR<0.05. Immune pathways should split myositis from sarcopenia",
+         x = NULL, y = NULL) +
+    nice_theme() + theme(axis.text.x = element_text(angle = 25, hjust = 1))
+}
+```
+
+```{r tf_dotplot}
+# 3 Significance aware TF dot plot
+FOCUS_TFS <- c("STAT1","IRF1","NFKB1","RELA","SPI1",         # immune axis
+               "ESRRA","NRF1","PPARGC1A","MEF2C",            # metabolic axis
+               "SP1","SMAD3","CEBPA","TP53")                 # shared / general
+plot_tf_dotplot <- function(tf_long, tfs = FOCUS_TFS) {
+  d <- dplyr::filter(tf_long, source %in% tfs)
+  d$source <- factor(d$source, levels = rev(tfs[tfs %in% d$source]))
+  lim <- max(abs(d$score), na.rm = TRUE)
+  ggplot(d, aes(condition, source, color = score, size = -log10(adj_p + 1e-6))) +
+    geom_point() +
+    scale_color_gradient2(low = "#4c72b0", mid = "white", high = "#c44e52",
+                          midpoint = 0, limits = c(-lim, lim), name = "ULM score") +
+    scale_size(range = c(1, 8), name = "-log10 adj p") +
+    labs(title = "TF activity (size = significance)", x = NULL, y = NULL) +
+    nice_theme() + theme(axis.text.x = element_text(angle = 25, hjust = 1))
+}
+```
+
+```{r supplementary}
+export_functional_tables <- function(enr, tf_long, prog = NULL) {
+  enr_out <- enr |> dplyr::filter(padj < 0.25) |>
+    dplyr::mutate(leadingEdge = vapply(leadingEdge, function(x) paste(x, collapse = ","), character(1)))
+  utils::write.table(enr_out, file.path(CONFIG$dirs$tables, "enrichment_significant.tsv"),
+                     sep = "\t", quote = FALSE, row.names = FALSE)
+  utils::write.table(tf_long, file.path(CONFIG$dirs$tables, "tf_activity_all_conditions.tsv"),
+                     sep = "\t", quote = FALSE, row.names = FALSE)
+  if (!is.null(prog))
+    utils::write.table(prog, file.path(CONFIG$dirs$tables, "progeny_activity.tsv"),
+                       sep = "\t", quote = FALSE, row.names = FALSE)
+  message("[export] wrote enrichment / TF / PROGENy tables to ", CONFIG$dirs$tables, "/")
+}
+```
+
+```{r functional_extra, fig.width=10, fig.height=6}
+le <- pathway_leading_edge("HALLMARK_OXIDATIVE_PHOSPHORYLATION", min_diseases = 4)
+plot_leading_edge(le)
+
+prog <- run_progeny()
+plot_progeny(prog)
+
+plot_tf_dotplot(tf_long)
+
+export_functional_tables(enr, tf_long, prog)
+```
+
+**PROGENy.** Focus on 14 signalling pathways (JAK-STAT, TNFa, NFkB, TGFb, p53, Hypoxia, Androgen, Estrogen, ...). Biological expectation (a real sanity check for the two-axis model):
+
+-   JAK-STAT / TNFa / NFkB : HIGH in myositis (immune axis), low/near-zero in sarcopenia -\> confirms the DIVERGENT axis.
+-   p53 / Hypoxia : plausibly up in both (stress/senescence).
+-   Androgen / Estrogen : relevant to sarcopenia.
+
+### Part 6 Cross-disease comparison + permutation null
+
+**We are testing**: the myositis VS sarcopenia TF similarity is real convergence ONLY if it exceeds what shared skeletal-muscle tissue already guarantees.
+
+**Concordance gates and their sensitivity (Section 13).** Two nested gates guard against over-interpretation.
+
+**Gate B** is a within-cohort label-permutation null: the observed sarcopenia VS myositis TF-activity correlation must exceed the distribution obtained when disease labels are shuffled within cohort, it must beat what shared skeletal-muscle tissue alone guarantees.
+
+**Gate C** requires a TF's direction to agree across *all* sarcopenia cohorts. This all-cohort rule is deliberately conservative: it favours cross-cohort reproducibility over sensitivity and can discard genuine cohort-specific effects, so it is reported alongside a relaxed **majority-concordance** rule as a sensitivity analysis, and TFs that disagree across cohorts are surfaced for inspection (possible biological heterogeneity) rather than silently dropped. Per-gate attrition (shared -\> majority -\> all-concordant) is printed so the funnel from candidate to consensus TFs is auditable. TF activities use decoupleR ULM over CollecTRI regulons.
+
+```{r comparison_setup}
+have_future <- requireNamespace("future", quietly = TRUE) &&
+               requireNamespace("future.apply", quietly = TRUE)
+ 
+# Disease class annotation (descriptive clinical grouping) used in the heatmaps.
+CLASS_ANN <- data.frame(
+  Class = c(Sarcopenia = "Ageing/Degenerative", IMNM = "Immune/Necrotising",
+            DM = "Immune/Interferon", AS = "Immune/Antisynthetase", IBM = "Degenerative"),
+  row.names = conds)
+```
+
+```{r spearman}
+# 1 Cross disease TF-activity correlation (Spearman)
+# Spearman = compares the RANKING of TF activity, robust to scale
+# differences between diseases. High values are EXPECTED (shared tissue)
+# -> this heatmap sets up the baseline that Gate B must beat.
+plot_tf_correlation <- function() {
+  cc <- cor(score_mat, method = "spearman")
+  pheatmap::pheatmap(cc, display_numbers = TRUE, number_format = "%.2f",
+                     clustering_method = "ward.D2",
+                     annotation_row = CLASS_ANN, annotation_col = CLASS_ANN,
+                     color = colorRampPalette(c("#4c72b0","white","#c44e52"))(100),
+                     breaks = seq(-1, 1, length.out = 101),
+                     main = "TF-activity correlation (Spearman)")
+}
+ 
+# Pathway-level correlation, from the multi-DB enrichment table (default Hallmark).
+plot_pathway_correlation <- function(enr, collection = "Hallmark") {
+  m <- enr |> dplyr::filter(collection == !!collection) |>
+    dplyr::select(condition, pathway, NES) |>
+    tidyr::pivot_wider(names_from = condition, values_from = NES) |>
+    tibble::column_to_rownames("pathway") |> as.matrix()
+  m <- m[stats::complete.cases(m), intersect(conds, colnames(m)), drop = FALSE]
+  pheatmap::pheatmap(cor(m, method = "spearman"), display_numbers = TRUE, number_format = "%.2f",
+                     clustering_method = "ward.D2",
+                     annotation_row = CLASS_ANN, annotation_col = CLASS_ANN,
+                     color = colorRampPalette(c("#4c72b0","white","#c44e52"))(100),
+                     breaks = seq(-1, 1, length.out = 101),
+                     main = paste0("Pathway NES correlation (", collection, ") - baseline: tissue"))
+}
+```
+
+```{r}
+# 2 Label-permutation null within cohort
+# Shuffle healthy/sarcopenia labels WITHIN each cohort (preserving cohort
+# structure), recompute the sarcopenia TF profile, correlate with the FIXED
+# myositis profile. Observed r above the null -> convergence beyond tissue.
+# voom weights are fixed and labels permuted on top (standard, efficient;
+# weights are ~label-invariant). Refs: Phipson & Smyth 2010.
+run_gate_B <- function(nperm = CONFIG$perm$nperm,
+                       sided  = CONFIG$perm$sided,
+                       workers = CONFIG$perm$workers) {
+  cache <- ckpt_load(sprintf("gate_B_%d_%s", nperm, sided)); if (!is.null(cache)) return(cache)
+  ds <- datasets$sarcopenia
+  idx <- which(ds$meta$group %in% c("healthy","sarcopenia") & !is.na(ds$meta$age))
+  meta_hs   <- droplevels(ds$meta[idx, , drop = FALSE])
+  counts_hs <- ds$counts[, idx, drop = FALSE]
+  obs_lab   <- factor(meta_hs$group, levels = c("healthy","sarcopenia"))
+ 
+  # voom once, on the two-group subset (binary design)
+  base_d <- model.matrix(~ 0 + group + cohort_center + age, meta_hs); colnames(base_d) <- make.names(colnames(base_d))
+  dge <- edgeR::DGEList(counts_hs); dge <- edgeR::calcNormFactors(dge[edgeR::filterByExpr(dge, base_d), ])
+  v_hs <- limma::voomWithQualityWeights(dge, base_d, plot = FALSE)
+  net  <- net_for(rownames(v_hs))
+  myo_fixed <- score_mat[, c("IMNM","DM","AS","IBM"), drop = FALSE]
+ 
+  t_from_labels <- function(lab) {
+    d <- model.matrix(~ 0 + lab + cohort_center + age, data = cbind(meta_hs, lab = lab))
+    colnames(d) <- make.names(colnames(d))
+    cm  <- limma::makeContrasts("labsarcopenia - labhealthy", levels = d)
+    fit <- limma::eBayes(limma::contrasts.fit(limma::lmFit(v_hs, d), cm))
+    fit$t[, 1]
+  }
+  shuffle_within_cohort <- function() {
+    lab <- obs_lab
+    for (co in levels(meta_hs$cohort_center)) { j <- which(meta_hs$cohort_center == co); lab[j] <- sample(lab[j]) }
+    lab
+  }
+  set.seed(CONFIG$seed)
+  labs <- c(list(obs_lab), replicate(nperm, shuffle_within_cohort(), simplify = FALSE))
+  names(labs) <- c("obs", sprintf("p%04d", seq_len(nperm)))
+ 
+  if (have_future) {
+    future::plan(future::multisession, workers = workers)
+    Tmat <- future.apply::future_vapply(labs, t_from_labels, numeric(nrow(v_hs)), future.seed = TRUE)
+    future::plan(future::sequential)
+  } else {
+    message("[Gate B] future/future.apply not installed - running sequentially (slower)")
+    Tmat <- vapply(labs, t_from_labels, numeric(nrow(v_hs)))
+  }
+  rownames(Tmat) <- rownames(v_hs)
+ 
+  ulm <- decoupleR::run_ulm(mat = Tmat, network = net, .source = "source",
+                            .target = "target", .mor = "mor", minsize = CONFIG$ulm$minsize) |>
+    dplyr::filter(statistic == "ulm") |>
+    dplyr::select(source, condition, score) |>
+    tidyr::pivot_wider(names_from = condition, values_from = score) |>
+    tibble::column_to_rownames("source") |> as.matrix()
+  ulm <- ulm[, names(labs), drop = FALSE]
+ 
+  sh   <- intersect(rownames(ulm), rownames(myo_fixed))
+  cmat <- cor(ulm[sh, ], myo_fixed[sh, ], method = "spearman", use = "complete.obs")
+  r_obs    <- cmat["obs", ]
+  null_mat <- cmat[setdiff(rownames(cmat), "obs"), , drop = FALSE]; colnames(null_mat) <- colnames(myo_fixed)
+ 
+  emp_p <- sapply(colnames(null_mat), function(s) {
+    if (sided == "one") (sum(null_mat[, s] >= r_obs[s]) + 1) / (nperm + 1)
+    else                (sum(abs(null_mat[, s]) >= abs(r_obs[s])) + 1) / (nperm + 1)
+  })
+  q <- if (sided == "one") 0.95 else 0.975
+  summ <- data.frame(
+    subtype  = colnames(null_mat),
+    r_obs    = r_obs[colnames(null_mat)],
+    null_q   = apply(null_mat, 2, quantile, q),
+    emp_p    = emp_p,
+    verdict  = ifelse(emp_p < 0.05, "beyond tissue", "n.s. (tissue)"))
+  out <- list(summary = summ, null = null_mat, nperm = nperm, sided = sided)
+  ckpt_save(out, sprintf("gate_B_%d_%s", nperm, sided)); out
+}
+ 
+plot_gate_B <- function(gb) {
+  print(gb$summary, row.names = FALSE)
+  null_long <- as.data.frame(gb$null) |> tidyr::pivot_longer(dplyr::everything(),
+                                                             names_to = "subtype", values_to = "r")
+  ggplot(null_long, aes(r, subtype)) +
+    geom_violin(fill = "grey85", color = NA) +
+    geom_point(data = gb$summary, aes(r_obs, subtype, color = verdict), size = 4) +
+    scale_color_manual(values = c(`beyond tissue` = "#c44e52", `n.s. (tissue)` = "grey40"), name = NULL) +
+    labs(title = sprintf("sarcopenia<->myositis TF similarity vs null (%d perms, %s-sided)",
+                         gb$nperm, gb$sided),
+         subtitle = "Grey = within-cohort shuffled null; dot = observed correlation",
+         x = "Spearman r (Sarcopenia vs subtype)", y = NULL) + nice_theme()
+}
+```
+
+```{r per_cohort_concordance}
+# 3 Per cohort concordance (robustness)
+# A TF counts only if its direction agrees across ALL sarcopenia cohorts.
+cohort_concordance <- function() {
+  cache <- ckpt_load("cohort_concordance"); if (!is.null(cache)) return(cache)
+  ds <- datasets$sarcopenia
+  mini_tf <- function(sub_counts, sub_meta) {
+    d <- model.matrix(~ 0 + group + age, data = sub_meta); colnames(d) <- make.names(colnames(d))
+    dge <- edgeR::DGEList(sub_counts); dge <- edgeR::calcNormFactors(dge[edgeR::filterByExpr(dge, d), ])
+    v  <- limma::voomWithQualityWeights(dge, d, plot = FALSE)
+    cm <- limma::makeContrasts("groupsarcopenia - grouphealthy", levels = d)
+    fit <- limma::eBayes(limma::contrasts.fit(limma::lmFit(v, d), cm))
+    tt <- limma::topTable(fit, number = Inf, sort.by = "none")
+    r <- decoupleR::run_ulm(matrix(tt$t, ncol = 1, dimnames = list(rownames(tt), "s")),
+                            net_for(rownames(tt)), .source = "source", .target = "target",
+                            .mor = "mor", minsize = CONFIG$ulm$minsize) |>
+      dplyr::filter(statistic == "ulm")
+    setNames(r$score, r$source)
+  }
+  cohort_tf <- lapply(levels(ds$meta$cohort_center), function(co) {
+    j <- which(ds$meta$cohort_center == co & ds$meta$group %in% c("healthy","sarcopenia") & !is.na(ds$meta$age))
+    mini_tf(ds$counts[, j], droplevels(ds$meta[j, ]))
+  })
+  names(cohort_tf) <- levels(ds$meta$cohort_center)
+  tf_shared  <- Reduce(intersect, lapply(cohort_tf, names))
+  cohort_mat <- sapply(cohort_tf, function(v) v[tf_shared]); rownames(cohort_mat) <- tf_shared
+  n_coh   <- ncol(cohort_mat)
+  agree_n <- apply(sign(cohort_mat), 1, function(sg) max(table(sg)))  # size of largest same-sign group
+  concordant <- tf_shared[agree_n == n_coh]                           # strict: ALL cohorts agree
+  majority   <- tf_shared[agree_n >  n_coh / 2]                       # relaxed: > half agree
+  discordant <- tf_shared[agree_n <  n_coh]                           # >=1 cohort disagrees
+  # Gate C is CONSERVATIVE by design (Section 13):
+  # All-cohort agreement trades sensitivity for cross-cohort reproducibility,
+  # so a pan-disease TF cannot be an artefact of one cohort.
+  # The majority rule is reported as a sensitivity analysis.
+  # Discordant TFs are kept for inspection (heterogeneity), not discarded.
+  message(sprintf("[Gate C] %d cohorts | shared: %d | all-concordant: %d | majority: %d | discordant: %d",
+                  n_coh, length(tf_shared), length(concordant), length(majority), length(discordant)))
+  out <- list(cohort_tf = cohort_tf, cohort_mat = cohort_mat,
+              concordant_tfs = concordant, majority_tfs = majority, discordant_tfs = discordant,
+              attrition = c(shared = length(tf_shared), majority = length(majority),
+                            all_concordant = length(concordant), discordant = length(discordant)))
+  ckpt_save(out, "cohort_concordance"); out
+}
+```
+
+```{r pan_disease_shortlist}
+# 4 Pan-disease shortlist
+# significant & same-direction in >=2 myositis subtypes
+# AND concordant across all sarcopenia cohorts.
+pan_disease_shortlist <- function(conc) {
+  myo_sig <- tf_myo |> dplyr::filter(adj_p < 0.05) |> dplyr::group_by(source) |>
+    dplyr::summarise(n_myo = dplyr::n_distinct(condition),
+                     myo_dir = ifelse(length(unique(direction)) == 1, unique(direction), "mixed"),
+                     .groups = "drop") |>
+    dplyr::filter(n_myo >= 2, myo_dir != "mixed")
+  cm <- conc$cohort_mat
+  pan <- myo_sig |> dplyr::filter(source %in% conc$concordant_tfs) |>
+    dplyr::mutate(sarc_dir = ifelse(rowMeans(cm[source, , drop = FALSE]) > 0, "activated", "repressed"),
+                  axis = dplyr::case_when(
+                    sarc_dir == myo_dir & sarc_dir == "repressed" ~ "shared-repressed",
+                    sarc_dir == myo_dir                           ~ "shared-activated",
+                    TRUE                                          ~ "discordant"))
+  utils::write.table(pan, file.path(CONFIG$dirs$tables, "PanDisease_TF_shortlist.tsv"),
+                     sep = "\t", quote = FALSE, row.names = FALSE)
+  cat(sprintf("Pan-disease shortlist: %d TFs (written to tables/)\n", nrow(pan)))
+  pan
+}
+ 
+plot_pan_disease <- function(pan) {
+  d <- dplyr::filter(pan, axis != "discordant")
+  d$source <- factor(d$source, levels = d$source[order(d$axis, d$source)])
+  ggplot(d, aes(source, 1, fill = axis)) + geom_tile(color = "white") +
+    scale_fill_manual(values = c(`shared-activated` = "#c44e52", `shared-repressed` = "#4c72b0")) +
+    labs(title = "Pan-disease regulator shortlist", x = NULL, y = NULL, fill = NULL) +
+    nice_theme() + theme(axis.text.y = element_blank(), axis.ticks.y = element_blank(),
+                         axis.text.x = element_text(angle = 60, hjust = 1, size = 7))
+}
+```
+
+```{r 2axis}
+# 5 Two axis synthesis
+# immune/interferon activity vs metabolic activity
+plot_two_axis <- function() {
+  immune_ax <- intersect(c("STAT1","IRF1","NFKB1","SPI1","RELA"), rownames(score_mat))
+  metab_ax  <- intersect(c("ESRRA","PPARGC1A","NRF1","MEF2C"),    rownames(score_mat))
+  df <- data.frame(condition = conds,
+                   immune    = colMeans(score_mat[immune_ax, conds, drop = FALSE]),
+                   metabolic = colMeans(score_mat[metab_ax,  conds, drop = FALSE]))
+  ggplot(df, aes(immune, metabolic, label = condition, color = condition)) +
+    geom_hline(yintercept = 0, color = "grey70") + geom_vline(xintercept = 0, color = "grey70") +
+    geom_point(size = 5) + ggrepel::geom_text_repel(size = 4.5, fontface = "bold") +
+    scale_color_manual(values = disease_colors, guide = "none") +
+    labs(title = "Two axes, five diseases",
+         subtitle = "x = immune/interferon TF activity; y = metabolic TF activity",
+         x = "Immune axis (activated ->)", y = "Metabolic axis (<- repressed)") + nice_theme()
+}
+```
+
+```{r comparison, fig.width=9, fig.height=6}
+plot_tf_correlation()                      # the tissue baseline, visualized
+plot_pathway_correlation(enr)              # same at pathway level
+
+gb <- run_gate_B(nperm = 100)             # 100-perm within-cohort null
+plot_gate_B(gb)
+
+conc <- cohort_concordance()               
+if (!is.null(conc$attrition)) { cat("[Gate C] attrition (Section 13) - shared -> majority -> all-concordant:\n"); print(conc$attrition) }
+if (!is.null(conc$discordant_tfs) && length(conc$discordant_tfs))
+  cat(sprintf("[Gate C] %d cohort-DISCORDANT TFs retained for inspection (heterogeneity), e.g.: %s\n",
+              length(conc$discordant_tfs), paste(head(conc$discordant_tfs, 10), collapse = ", ")))
+if (!is.null(conc$majority_tfs))
+  cat(sprintf("[Gate C sensitivity] pan-disease-eligible TFs - strict(all-cohort): %d | majority(>half): %d\n",
+              length(intersect(conc$concordant_tfs, unique(tf_myo$source))),
+              length(intersect(conc$majority_tfs,   unique(tf_myo$source)))))
+pan  <- pan_disease_shortlist(conc)
+plot_pan_disease(pan)
+plot_two_axis()                            # synthesis
+```
+
+### Part 7 USF1 Target-gene landscape (exploratory)
+
+```{r usf1_pergroup}
+summ_groups <- function(mat, groups, genes) {
+  genes <- intersect(genes, rownames(mat))
+  m     <- mat[genes, , drop = FALSE]
+  z     <- t(scale(t(m))); z[is.na(z)] <- 0 # per-gene z across this dataset
+  med   <- matrixStats::rowMedians(m)
+  above <- m > med                          # each gene vs its own median
+  g <- factor(as.character(groups))
+  purrr::map_dfr(levels(g), function(lv) {
+    j <- which(g == lv); if (!length(j)) return(NULL)
+    data.frame(gene = genes, group = lv,
+               meanz     = rowMeans(z[, j, drop = FALSE]),
+               pct_above = 100 * rowMeans(above[, j, drop = FALSE]))
+  })
+}
+```
+
+```{r usf1 landscape}
+usf1_landscape <- function(tf = "USF1", top_n = 20) {
+  tg     <- unique(collectri_net$target[collectri_net$source == tf])
+  sarc_l <- results$sarcopenia$logcpm; myo_l <- results$myositis$logcpm
+  g_common <- Reduce(intersect, list(tg, rownames(sarc_l), rownames(myo_l)))
+  cat(sprintf("%s targets present in both datasets: %d\n", tf, length(g_common)))
+ 
+  sarc_part <- summ_groups(sarc_l, datasets$sarcopenia$meta$group, g_common) |>
+    dplyr::filter(group %in% c("healthy","sarcopenia")) |>
+    dplyr::mutate(group = dplyr::recode(group, healthy = "Healthy", sarcopenia = "Sarcopenia"))
+  myo_part  <- summ_groups(myo_l, datasets$myositis$meta$diagnosis, g_common) |>
+    dplyr::mutate(group = dplyr::recode(group, `normal muscle` = "Normal muscle"))
+ 
+  dot <- dplyr::bind_rows(sarc_part, myo_part)
+  col_levels <- c("Healthy","Sarcopenia","Normal muscle","IMNM","DM","AS","IBM")
+  dot$group  <- factor(dot$group, levels = col_levels); dot <- dplyr::filter(dot, !is.na(group))
+ 
+  myo_grp_mean <- sapply(split(seq_len(ncol(myo_l)), datasets$myositis$meta$diagnosis),
+                         function(j) rowMeans(myo_l[g_common, j, drop = FALSE]))
+  rng <- apply(myo_grp_mean, 1, function(x) diff(range(x)))
+  top <- names(sort(rng, decreasing = TRUE))[seq_len(min(top_n, length(rng)))]
+  d   <- dplyr::filter(dot, gene %in% top); d$gene <- factor(d$gene, levels = rev(top))
+  list(data = d, top = top, n_targets = length(g_common))
+}
+ 
+plot_usf1_landscape <- function(land) {
+  ggplot(land$data, aes(group, gene, color = pmax(pmin(meanz, 2), -2), size = pct_above)) +
+    geom_point() +
+    scale_color_gradient2(low = "#4c72b0", mid = "white", high = "#c44e52", midpoint = 0,
+                          limits = c(-2, 2), name = "Mean z") +
+    scale_size(range = c(1, 8), limits = c(0, 100), name = "% above median") +
+    labs(title = "USF1 target genes across muscle diseases",
+         subtitle = "Top targets by myositis expression range (EXPLORATORY - see caveat)",
+         x = NULL, y = NULL) +
+    nice_theme() + theme(axis.text.x = element_text(angle = 30, hjust = 1))
+}
+```
+
+```{r usf1_tf_overlap}
+plot_target_overlap <- function(tfs = c("STAT1","IRF1","NFKB1","SP1","SMAD3","TP53",
+                                        "USF1","CEBPA","ESRRA","PPARGC1A","NRF1")) {
+  reg <- split(collectri_net$target, collectri_net$source)[tfs]
+  reg <- reg[lengths(reg) >= 5]
+  jac <- function(a, b) length(intersect(a, b)) / length(union(a, b))
+  J <- outer(names(reg), names(reg), Vectorize(function(i, j) jac(reg[[i]], reg[[j]])))
+  dimnames(J) <- list(names(reg), names(reg))
+  pheatmap::pheatmap(J, display_numbers = TRUE, number_format = "%.2f", clustering_method = "ward.D2",
+                     color = colorRampPalette(RColorBrewer::brewer.pal(9, "Purples"))(100),
+                     main = "Target-gene overlap between focus TFs (Jaccard)", fontsize_number = 8)
+  cat("USF1 targets:", length(reg[["USF1"]]),
+      "| most overlapping:", names(sort(J["USF1", setdiff(colnames(J), "USF1")], decreasing = TRUE))[1], "\n")
+}
+```
+
+```{r usf1, fig.width=9, fig.height=7}
+land <- usf1_landscape("USF1"); plot_usf1_landscape(land)
+plot_target_overlap()
+```
+
+### Limitations, reproducibility, and next steps
+
+**What this analysis does and does not establish.** Every result is inference from steady-state bulk transcriptomes. It identifies transcriptional *programs* that recur across cohorts and annotation sources; it does not demonstrate causality, direction of effect, or a shared molecular mechanism. Where a TF is called "activated" or a pathway "repressed", this is inferred regulatory activity (coordinated target-gene direction), not a measured change in transcript or protein abundance.
+
+**Principal limitations.**
+
+-   *No external validation yet.* All conclusions are internal to the analysed cohorts. Until an independent dataset reproduces the pan-disease axis, the findings are provisional.
+-   *Single myositis cohort.* Myositis subtypes come from one series (GSE220915) with no centre/age metadata, so its design cannot adjust for confounders that the sarcopenia design can; subtype and cohort effects are partially confounded.
+-   *Corroboration is not independent validation.* ULM and enrichment read the same per-gene statistics, and the enrichment databases overlap in gene membership; their agreement is expected and must not be counted as multiple independent confirmations.
+-   *Inference depends on prior-knowledge quality.* TF-activity estimates are only as complete and correct as the CollecTRI regulon; small/biased regulons are flagged low-confidence, and TFs with no regulon are simply invisible **(absence of evidence is not evidence of absence**).
+-   *Bulk, not single-cell.* Cell composition is estimated from marker signatures, not measured; immune adjustment reduces but cannot remove composition confounding of the metabolic axis.
+-   *Label provenance.* Myositis labels rely on GEO titles cross-checked against a transcribed index map (Gate A); a silent upstream re-ordering of GEO samples would defeat both sources.
+-   *Cross-sectional and observational.* No longitudinal or perturbation data, so severity "trends" are between-subject gradients, not within-subject progression.
+-   *Modest power.* Some contrasts yield few DEGs; a null result there may reflect sample size rather than biology.
+
+**Would be good to do.**
+
+-   *External validation cohort.* Re-run the registry-driven engine on an independent muscle-disease RNA-seq dataset (one new registry entry) and test whether the pan-disease TF shortlist and metabolic axis replicate.
+
+**Reproducibility statement.** The pipeline is registry-driven and reruns end-to-end (adding a disease = adding one registry entry). A global seed (`CONFIG$seed = 2026`) is set; intermediate objects are checkpointed under `checkpoints/` delete this folder to force a clean recompute after any code change. Inputs are the public accessions in the provenance table plus MitoCarta3.0; exact package versions are captured by `sessionInfo()` below. All thresholds (FDR, logFC, ULM minsize/low-confidence, QC fractions) live in `CONFIG`, so every analytical cut is documented in one place.
+
+### References (methods)
+
+**Differential expression / normalisation:** Ritchie et al. (2015) *limma*, Nucleic Acids Research 43:e47; Law et al. (2014) *voom*, Genome Biology 15:R29; Liu et al. (2015) *voomWithQualityWeights*, Nucleic Acids Research 43:e97; Robinson et al. (2010) *edgeR*, Bioinformatics 26:139; Chen et al. (2016) RNA-seq analysis (`filterByExpr`), F1000Research 5:1438.
+
+**TF / pathway activity:** Badia-i-Mompel et al. (2022) *decoupleR*, Bioinformatics Advances 2:vbac016; Müller-Dott et al. (2023) *CollecTRI*, Nucleic Acids Research 51:10934; Schubert et al. (2018) *PROGENy*, Nature Communications 9:20.
+
+**Enrichment / gene sets:** Subramanian et al. (2005) *GSEA*, PNAS 102:15545; Korotkevich et al. (2021) *fgsea*, bioRxiv 060012; Liberzon et al. (2015) *MSigDB Hallmark*, Cell Systems 1:417; Gillespie et al. (2022) *Reactome*, Nucleic Acids Research 50:D687; Rath et al. (2021) *MitoCarta3.0*, Nucleic Acids Research 49:D1541.
+
+**Permutation inference:** Phipson & Smyth (2010), Statistical Applications in Genetics and Molecular Biology 9:Article 39.
+
+```{r session}
+sessionInfo()
+```

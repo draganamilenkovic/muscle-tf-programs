@@ -36,6 +36,11 @@ The shared engine (`load_counts` → `process_dataset`) handles the rest.
 ```
 .
 ├── README.md
+├── LICENSE                    # MIT
+├── CITATION.cff               # "Cite this repository" metadata
+├── renv.lock                  # locked package versions (run renv::snapshot())
+├── muscle-tf-programs.Rproj   # RStudio project (sets working dir to root)
+├── .gitignore
 ├── setup.R                    # install CRAN + Bioconductor deps; renv notes
 ├── 00_download_data.R         # fetch GEO inputs into data/
 ├── run_all.R                  # sources R/01..08 in order; writes plots/ + tables/
@@ -48,6 +53,9 @@ The shared engine (`load_counts` → `process_dataset`) handles the rest.
 │   ├── 06_functional_extra.R  # leading-edge, PROGENy, TF dot plot, table export
 │   ├── 07_comparison.R        # cross-disease correlation, Gate B/C, shortlist, synthesis
 │   └── 08_usf1.R              # USF1 exploratory landscape + sessionInfo
+├── report/                    # narrative notebook + knitted report
+│   ├── rad_revised.Rmd        # human-readable analysis writeup (run/knit for the story)
+│   └── rad.html               # knitted HTML report
 ├── data/                      # raw inputs (not committed) — see "Required input data"
 ├── checkpoints/               # cached intermediate objects (auto)
 ├── tables/                    # exported tables (auto)

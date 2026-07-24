@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "muscle-tf-programs: comparative transcription-factor program analysis in sarcopenia and idiopathic inflammatory myopathy"
+authors:
+  - family-names: "Milenković"
+    given-names: "Dragana"
+    affiliation: "University of Primorska"
+    email: "89231072@student.upr.si"
+version: "1.0.0"
+date-released: "2026-07-24"
+license: MIT
+repository-code: "https://github.com/<your-username>/muscle-tf-programs"
+keywords:
+  - RNA-seq
+  - transcriptomics
+  - bioinformatics
+  - sarcopenia
+  - myositis
+  - transcription-factor activity
+  - reproducible research
+abstract: >
+  A modular, reproducible R pipeline that compares skeletal-muscle bulk RNA-seq
+  across sarcopenia and four idiopathic inflammatory myopathy subtypes (IMNM, DM,
+  AS, IBM) to identify shared versus disease-specific transcription-factor and
+  pathway programs, with validation gates (label audit, permutation null against a
+  shared-tissue baseline, per-cohort concordance).
